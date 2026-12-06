@@ -4,6 +4,9 @@
   const MAX_LOG_LINES = 2000;
   const MAX_CMD_HISTORY = 50;
   const SCROLL_PIN_THRESHOLD_PX = 36;
+  const MASKED_ADDRESS_TEXT = '••••••••••••••••';
+  const DEFAULT_SERVER_ADDRESS = 'mc.rgfamily.app';
+  const DEFAULT_RAM = '6G';
   const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]', '']);
 
   function isLocalEnvironment() {
@@ -24,6 +27,11 @@
     const explicitApiBase = options.apiBase ?? dataset.apiBase ?? globalCfg.apiBase;
     const explicitWsUrl = options.wsUrl ?? dataset.wsUrl ?? globalCfg.wsUrl;
     const wsPath = options.wsPath ?? dataset.wsPath ?? globalCfg.wsPath ?? '/ws/mc';
+    const serverAddress =
+      options.serverAddress ??
+      dataset.serverAddress ??
+      globalCfg.serverAddress ??
+      DEFAULT_SERVER_ADDRESS;
 
     const local = isLocalEnvironment();
 
@@ -48,7 +56,7 @@
       wsUrl = `${wsProto}//${window.location.host}${normalizedPath}`;
     }
 
-    return { apiBase, wsUrl, isLocal: local };
+    return { apiBase, wsUrl, serverAddress, isLocal: local };
   }
 
   function normalizeOnlineFlag(value) {
@@ -76,6 +84,12 @@
     return null;
   }
 
+  function normalizeRamOption(value) {
+    if (typeof value !== 'string') return null;
+    const match = value.trim().toUpperCase().match(/^(\d+)\s*G(?:B)?$/);
+    return match ? `${match[1]}G` : null;
+  }
+
   function normalizeLogItem(item, defaultStream = 'stdout') {
     if (item === null || item === undefined) return [];
     if (typeof item === 'string') {
@@ -97,7 +111,6 @@
     if (!raw) return [];
     const normalized = String(raw).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
     const parts = normalized.split('\n');
-    // Trim a single trailing empty element produced by a trailing newline
     if (parts.length > 1 && parts[parts.length - 1] === '') {
       parts.pop();
     }
@@ -113,6 +126,22 @@
     return '';
   }
 
+  async function copyTextToClipboard(text) {
+    if (typeof navigator !== 'undefined' && navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+      return;
+    }
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand('copy');
+    document.body.removeChild(ta);
+  }
+
   class McServerCard {
     constructor(rootEl, options = {}) {
       if (!rootEl) {
@@ -126,6 +155,11 @@
       this.isOnline = false;
       this.isBusy = false;
       this.isSendingCommand = false;
+      this.isUpdatingRam = false;
+      this.isUpdatingWhitelist = false;
+      this.currentRam = DEFAULT_RAM;
+      this.isAddressVisible = false;
+      this.whitelist = [];
       this.wsConnected = false;
       this.autoScroll = true;
       this.lineCount = 0;
@@ -135,19 +169,33 @@
       this.reconnectTimer = null;
       this.reconnectAttempt = 0;
       this.feedbackTimer = null;
+      this.whitelistFeedbackTimer = null;
+      this.copyResetTimer = null;
 
       this.cmdHistory = [];
       this.cmdHistoryIndex = -1;
 
-      // DOM elements
+      // DOM elements — header & controls
       this.elBadge = rootEl.querySelector('[data-mc-badge]');
       this.elBadgeText = rootEl.querySelector('[data-mc-badge-text]');
       this.elWsDot = rootEl.querySelector('[data-mc-ws-dot]');
       this.elWsLabel = rootEl.querySelector('[data-mc-ws-label]');
       this.elStartBtn = rootEl.querySelector('[data-mc-start]');
       this.elStopBtn = rootEl.querySelector('[data-mc-stop]');
+      this.elRamWrap = rootEl.querySelector('[data-mc-ram-wrap]');
+      this.elRamSelect = rootEl.querySelector('[data-mc-ram]');
       this.elClearBtn = rootEl.querySelector('[data-mc-clear]');
       this.elFeedback = rootEl.querySelector('[data-mc-feedback]');
+
+      // DOM elements — connection info bar
+      this.elAddressValue = rootEl.querySelector('[data-mc-address-value]');
+      this.elAddressToggle = rootEl.querySelector('[data-mc-address-toggle]');
+      this.elAddressEyeOpen = rootEl.querySelector('[data-mc-eye-open]');
+      this.elAddressEyeClosed = rootEl.querySelector('[data-mc-eye-closed]');
+      this.elAddressCopy = rootEl.querySelector('[data-mc-address-copy]');
+      this.elAddressCopyLabel = rootEl.querySelector('[data-mc-address-copy-label]');
+
+      // DOM elements — console & command input
       this.elViewport = rootEl.querySelector('[data-mc-console]');
       this.elEmpty = rootEl.querySelector('[data-mc-empty]');
       this.elLineCount = rootEl.querySelector('[data-mc-line-count]');
@@ -157,14 +205,35 @@
       this.elInput = rootEl.querySelector('[data-mc-input]');
       this.elSendBtn = rootEl.querySelector('[data-mc-send]');
 
+      // DOM elements — whitelist manager
+      this.elWhitelistCount = rootEl.querySelector('[data-mc-whitelist-count]');
+      this.elWhitelistChips = rootEl.querySelector('[data-mc-whitelist-chips]');
+      this.elWhitelistForm = rootEl.querySelector('[data-mc-whitelist-form]');
+      this.elWhitelistInput = rootEl.querySelector('[data-mc-whitelist-input]');
+      this.elWhitelistAddBtn = rootEl.querySelector('[data-mc-whitelist-add]');
+      this.elWhitelistFeedback = rootEl.querySelector('[data-mc-whitelist-feedback]');
+
       this.bindEvents();
+      this.renderAddress();
+      this.renderWhitelist();
       this.renderState();
       this.connectWebSocket();
+      this.loadRam();
+      this.loadWhitelist();
     }
 
     bindEvents() {
       this._onStartClick = () => this.sendLifecycleAction('start');
       this._onStopClick = () => this.sendLifecycleAction('stop');
+      this._onRamChange = () => {
+        if (!this.elRamSelect) return;
+        this.updateRam(this.elRamSelect.value);
+      };
+      this._onAddressToggle = () => {
+        this.isAddressVisible = !this.isAddressVisible;
+        this.renderAddress();
+      };
+      this._onAddressCopy = () => this.copyServerAddress();
       this._onClearClick = () => this.clearConsole();
       this._onJumpClick = () => {
         this.autoScroll = true;
@@ -183,6 +252,10 @@
       this._onFormSubmit = (event) => {
         event.preventDefault();
         this.sendCommand();
+      };
+      this._onWhitelistSubmit = (event) => {
+        event.preventDefault();
+        this.addWhitelistPlayer();
       };
       this._onInputKeyDown = (event) => {
         if (event.key === 'ArrowUp') {
@@ -208,12 +281,18 @@
 
       if (this.elStartBtn) this.elStartBtn.addEventListener('click', this._onStartClick);
       if (this.elStopBtn) this.elStopBtn.addEventListener('click', this._onStopClick);
+      if (this.elRamSelect) this.elRamSelect.addEventListener('change', this._onRamChange);
+      if (this.elAddressToggle) this.elAddressToggle.addEventListener('click', this._onAddressToggle);
+      if (this.elAddressCopy) this.elAddressCopy.addEventListener('click', this._onAddressCopy);
       if (this.elClearBtn) this.elClearBtn.addEventListener('click', this._onClearClick);
       if (this.elJumpBtn) this.elJumpBtn.addEventListener('click', this._onJumpClick);
       if (this.elViewport) {
         this.elViewport.addEventListener('scroll', this._onViewportScroll, { passive: true });
       }
       if (this.elForm) this.elForm.addEventListener('submit', this._onFormSubmit);
+      if (this.elWhitelistForm) {
+        this.elWhitelistForm.addEventListener('submit', this._onWhitelistSubmit);
+      }
       if (this.elInput) this.elInput.addEventListener('keydown', this._onInputKeyDown);
     }
 
@@ -240,9 +319,65 @@
       }
     }
 
+    setWhitelistFeedback(message, tone = 'info', autoClearMs = 5000) {
+      if (!this.elWhitelistFeedback) return;
+      if (this.whitelistFeedbackTimer) {
+        clearTimeout(this.whitelistFeedbackTimer);
+        this.whitelistFeedbackTimer = null;
+      }
+      this.elWhitelistFeedback.textContent = message || '';
+      this.elWhitelistFeedback.dataset.tone = tone;
+      if (message && autoClearMs > 0) {
+        this.whitelistFeedbackTimer = setTimeout(() => {
+          if (this.elWhitelistFeedback) {
+            this.elWhitelistFeedback.textContent = '';
+            this.elWhitelistFeedback.dataset.tone = '';
+          }
+        }, autoClearMs);
+      }
+    }
+
     setOnline(online) {
       this.isOnline = Boolean(online);
       this.renderState();
+    }
+
+    renderAddress() {
+      if (this.elAddressValue) {
+        this.elAddressValue.textContent = this.isAddressVisible
+          ? this.config.serverAddress
+          : MASKED_ADDRESS_TEXT;
+        this.elAddressValue.dataset.masked = String(!this.isAddressVisible);
+      }
+      if (this.elAddressToggle) {
+        this.elAddressToggle.setAttribute('aria-pressed', String(this.isAddressVisible));
+        this.elAddressToggle.setAttribute(
+          'aria-label',
+          this.isAddressVisible ? 'Hide server address' : 'Reveal server address'
+        );
+        this.elAddressToggle.title = this.isAddressVisible
+          ? 'Hide server address'
+          : 'Reveal server address';
+      }
+      if (this.elAddressEyeOpen) this.elAddressEyeOpen.hidden = this.isAddressVisible;
+      if (this.elAddressEyeClosed) this.elAddressEyeClosed.hidden = !this.isAddressVisible;
+    }
+
+    async copyServerAddress() {
+      try {
+        await copyTextToClipboard(this.config.serverAddress);
+        if (this.elAddressCopyLabel) {
+          this.elAddressCopyLabel.textContent = 'Copied!';
+        }
+        if (this.copyResetTimer) clearTimeout(this.copyResetTimer);
+        this.copyResetTimer = setTimeout(() => {
+          if (this.elAddressCopyLabel) {
+            this.elAddressCopyLabel.textContent = 'Copy';
+          }
+        }, 2000);
+      } catch (_err) {
+        this.setFeedback('Could not copy server address to clipboard.', 'error', 4000);
+      }
     }
 
     renderState() {
@@ -263,6 +398,22 @@
         this.elStopBtn.disabled = !this.isOnline || this.isBusy;
       }
 
+      const ramDisabled = this.isOnline || this.isBusy || this.isUpdatingRam;
+      if (this.elRamSelect) {
+        this.elRamSelect.disabled = ramDisabled;
+        if (this.elRamSelect.value !== this.currentRam) {
+          const matchingOption = Array.from(this.elRamSelect.options).find(
+            (opt) => opt.value === this.currentRam
+          );
+          if (matchingOption) {
+            this.elRamSelect.value = this.currentRam;
+          }
+        }
+      }
+      if (this.elRamWrap) {
+        this.elRamWrap.dataset.disabled = String(ramDisabled);
+      }
+
       const cmdDisabled = !this.isOnline || this.isSendingCommand;
       if (this.elInput) {
         this.elInput.disabled = cmdDisabled;
@@ -276,6 +427,13 @@
       if (this.elSendBtn) {
         this.elSendBtn.disabled = cmdDisabled;
       }
+
+      if (this.elWhitelistInput) {
+        this.elWhitelistInput.disabled = this.isUpdatingWhitelist;
+      }
+      if (this.elWhitelistAddBtn) {
+        this.elWhitelistAddBtn.disabled = this.isUpdatingWhitelist;
+      }
     }
 
     connectWebSocket() {
@@ -285,12 +443,12 @@
         this.reconnectTimer = null;
       }
 
-      this.setWsStatus('reconnecting', `Connecting to bridge...`);
+      this.setWsStatus('reconnecting', 'Connecting to bridge...');
 
       let socket;
       try {
         socket = new WebSocket(this.config.wsUrl);
-      } catch (err) {
+      } catch (_err) {
         this.setWsStatus('disconnected', 'Bridge connection error');
         this.scheduleReconnect();
         return;
@@ -304,6 +462,8 @@
         this.reconnectAttempt = 0;
         const targetLabel = this.config.isLocal ? 'localhost:3005' : window.location.host;
         this.setWsStatus('connected', `Live stream • ${targetLabel}`);
+        this.loadRam();
+        this.loadWhitelist();
       });
 
       socket.addEventListener('message', (event) => {
@@ -340,7 +500,6 @@
       try {
         payload = JSON.parse(rawData);
       } catch (_err) {
-        // Fallback: treat non-JSON message as raw stdout line
         this.appendLines(normalizeLogItem(String(rawData), 'stdout'));
         return;
       }
@@ -351,12 +510,20 @@
 
       const type = typeof payload.type === 'string' ? payload.type.toLowerCase() : '';
 
-      // Always check if payload carries an authoritative status update
       if (type === 'status' || type === 'init' || type === 'state') {
         const parsedStatus = extractStatusFromPayload(payload);
         if (parsedStatus !== null) {
           this.setOnline(parsedStatus);
         }
+      }
+
+      if (type === 'ram' && payload.ram) {
+        const normalized = normalizeRamOption(payload.ram);
+        if (normalized) {
+          this.currentRam = normalized;
+          this.renderState();
+        }
+        return;
       }
 
       if (type === 'history' || type === 'init') {
@@ -365,7 +532,6 @@
         if (rawHistory !== undefined) {
           this.loadHistory(rawHistory);
         }
-        // Also apply status if bundled inside a history payload
         if (type === 'history') {
           const parsedStatus = extractStatusFromPayload(payload);
           if (parsedStatus !== null) {
@@ -382,7 +548,6 @@
         return;
       }
 
-      // Generic fallback if JSON payload has a line/message without a known type
       if ('line' in payload || 'message' in payload || 'data' in payload) {
         if (type !== 'status') {
           this.appendLines(normalizeLogItem(payload, payload.stream || 'stdout'));
@@ -431,7 +596,6 @@
 
       this.elViewport.appendChild(fragment);
 
-      // Trim oldest DOM nodes when exceeding MAX_LOG_LINES
       while (this.lineCount > MAX_LOG_LINES) {
         const firstLog = this.elViewport.querySelector('.mc-log');
         if (!firstLog) break;
@@ -494,6 +658,203 @@
       }
     }
 
+    async loadRam() {
+      if (!this.elRamSelect) return;
+      try {
+        const res = await fetch(`${this.config.apiBase}/api/mc/ram`, { method: 'GET' });
+        if (!res.ok) return;
+        const body = await this.parseResponseBody(res);
+        const normalized = normalizeRamOption(body.ram);
+        if (normalized) {
+          this.currentRam = normalized;
+          this.renderState();
+        }
+      } catch (_err) {
+        // Keep default 6G until bridge is reachable
+      }
+    }
+
+    async updateRam(nextRam) {
+      if (this.isOnline || this.isUpdatingRam) {
+        this.renderState();
+        return;
+      }
+
+      const previousRam = this.currentRam;
+      this.isUpdatingRam = true;
+      this.renderState();
+      this.setFeedback(`Updating RAM allocation to ${nextRam}...`, 'info', 0);
+
+      try {
+        const res = await fetch(`${this.config.apiBase}/api/mc/ram`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ram: nextRam }),
+        });
+        const body = await this.parseResponseBody(res);
+
+        if (!res.ok) {
+          throw new Error(body.error || body.message || `HTTP ${res.status}`);
+        }
+
+        const confirmed = normalizeRamOption(body.ram) || nextRam;
+        this.currentRam = confirmed;
+        this.setFeedback(body.message || `RAM allocation updated to ${confirmed}.`, 'success', 4000);
+      } catch (err) {
+        this.currentRam = previousRam;
+        this.setFeedback(`Failed to update RAM: ${err.message}`, 'error', 6000);
+      } finally {
+        this.isUpdatingRam = false;
+        this.renderState();
+      }
+    }
+
+    async loadWhitelist() {
+      if (!this.elWhitelistChips) return;
+      try {
+        const res = await fetch(`${this.config.apiBase}/api/mc/whitelist`, { method: 'GET' });
+        if (!res.ok) return;
+        const body = await this.parseResponseBody(res);
+        const players = Array.isArray(body) ? body : (Array.isArray(body.whitelist) ? body.whitelist : []);
+        this.whitelist = players;
+        this.renderWhitelist();
+      } catch (_err) {
+        // Bridge unreachable; retry on WS open
+      }
+    }
+
+    renderWhitelist() {
+      if (this.elWhitelistCount) {
+        const n = this.whitelist.length;
+        this.elWhitelistCount.textContent = `${n} ${n === 1 ? 'player' : 'players'}`;
+      }
+      if (!this.elWhitelistChips) return;
+
+      this.elWhitelistChips.textContent = '';
+
+      if (this.whitelist.length === 0) {
+        const empty = document.createElement('span');
+        empty.className = 'mc-whitelist__empty';
+        empty.textContent = 'No whitelisted players yet.';
+        this.elWhitelistChips.appendChild(empty);
+        return;
+      }
+
+      const fragment = document.createDocumentFragment();
+      for (const entry of this.whitelist) {
+        const name = typeof entry === 'string' ? entry : (entry && entry.name) || '';
+        const uuid = typeof entry === 'object' && entry && entry.uuid ? entry.uuid : '';
+        if (!name) continue;
+
+        const chip = document.createElement('span');
+        chip.className = 'mc-whitelist__chip';
+        if (uuid) {
+          chip.title = `UUID: ${uuid}`;
+        }
+
+        const label = document.createElement('span');
+        label.textContent = name;
+        chip.appendChild(label);
+
+        const removeBtn = document.createElement('button');
+        removeBtn.type = 'button';
+        removeBtn.className = 'mc-whitelist__chip-remove';
+        removeBtn.textContent = '×';
+        removeBtn.disabled = this.isUpdatingWhitelist;
+        removeBtn.setAttribute('aria-label', `Remove ${name} from whitelist`);
+        removeBtn.title = `Remove ${name}`;
+        removeBtn.addEventListener('click', () => this.removeWhitelistPlayer(name));
+        chip.appendChild(removeBtn);
+
+        fragment.appendChild(chip);
+      }
+
+      this.elWhitelistChips.appendChild(fragment);
+    }
+
+    async addWhitelistPlayer() {
+      if (!this.elWhitelistInput || this.isUpdatingWhitelist) return;
+      const username = this.elWhitelistInput.value.trim();
+      if (!username) return;
+
+      this.isUpdatingWhitelist = true;
+      this.renderState();
+      this.renderWhitelist();
+      this.setWhitelistFeedback(`Looking up "${username}" on Mojang...`, 'info', 0);
+
+      try {
+        const res = await fetch(`${this.config.apiBase}/api/mc/whitelist`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username }),
+        });
+        const body = await this.parseResponseBody(res);
+
+        if (!res.ok) {
+          throw new Error(body.error || body.message || `HTTP ${res.status}`);
+        }
+
+        if (Array.isArray(body.whitelist)) {
+          this.whitelist = body.whitelist;
+        } else if (body.player) {
+          this.whitelist = [...this.whitelist, body.player];
+        } else {
+          await this.loadWhitelist();
+        }
+
+        this.elWhitelistInput.value = '';
+        this.setWhitelistFeedback(
+          body.message || `Added ${body.player?.name || username} to whitelist.`,
+          'success',
+          4500
+        );
+      } catch (err) {
+        this.setWhitelistFeedback(err.message, 'error', 6500);
+      } finally {
+        this.isUpdatingWhitelist = false;
+        this.renderState();
+        this.renderWhitelist();
+        if (this.elWhitelistInput) this.elWhitelistInput.focus();
+      }
+    }
+
+    async removeWhitelistPlayer(name) {
+      if (!name || this.isUpdatingWhitelist) return;
+
+      this.isUpdatingWhitelist = true;
+      this.renderState();
+      this.renderWhitelist();
+      this.setWhitelistFeedback(`Removing ${name}...`, 'info', 0);
+
+      try {
+        const res = await fetch(
+          `${this.config.apiBase}/api/mc/whitelist/${encodeURIComponent(name)}`,
+          { method: 'DELETE' }
+        );
+        const body = await this.parseResponseBody(res);
+
+        if (!res.ok) {
+          throw new Error(body.error || body.message || `HTTP ${res.status}`);
+        }
+
+        if (Array.isArray(body.whitelist)) {
+          this.whitelist = body.whitelist;
+        } else {
+          this.whitelist = this.whitelist.filter(
+            (entry) => (entry?.name || '').toLowerCase() !== name.toLowerCase()
+          );
+        }
+
+        this.setWhitelistFeedback(body.message || `Removed ${name} from whitelist.`, 'success', 4000);
+      } catch (err) {
+        this.setWhitelistFeedback(`Failed to remove ${name}: ${err.message}`, 'error', 6000);
+      } finally {
+        this.isUpdatingWhitelist = false;
+        this.renderState();
+        this.renderWhitelist();
+      }
+    }
+
     async sendLifecycleAction(action) {
       if (this.isBusy) return;
       const endpoint = `${this.config.apiBase}/api/mc/${action}`;
@@ -552,7 +913,6 @@
           throw new Error(body.error || body.message || `HTTP ${res.status}`);
         }
 
-        // Save in local Up/Down history
         if (this.cmdHistory[this.cmdHistory.length - 1] !== command) {
           this.cmdHistory.push(command);
           if (this.cmdHistory.length > MAX_CMD_HISTORY) {
@@ -577,6 +937,8 @@
       this.destroyed = true;
       if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
       if (this.feedbackTimer) clearTimeout(this.feedbackTimer);
+      if (this.whitelistFeedbackTimer) clearTimeout(this.whitelistFeedbackTimer);
+      if (this.copyResetTimer) clearTimeout(this.copyResetTimer);
       if (this.ws) {
         try {
           this.ws.close(1000, 'Card unmounted');
@@ -584,10 +946,14 @@
       }
       if (this.elStartBtn) this.elStartBtn.removeEventListener('click', this._onStartClick);
       if (this.elStopBtn) this.elStopBtn.removeEventListener('click', this._onStopClick);
+      if (this.elRamSelect) this.elRamSelect.removeEventListener('change', this._onRamChange);
+      if (this.elAddressToggle) this.elAddressToggle.removeEventListener('click', this._onAddressToggle);
+      if (this.elAddressCopy) this.elAddressCopy.removeEventListener('click', this._onAddressCopy);
       if (this.elClearBtn) this.elClearBtn.removeEventListener('click', this._onClearClick);
       if (this.elJumpBtn) this.elJumpBtn.removeEventListener('click', this._onJumpClick);
       if (this.elViewport) this.elViewport.removeEventListener('scroll', this._onViewportScroll);
       if (this.elForm) this.elForm.removeEventListener('submit', this._onFormSubmit);
+      if (this.elWhitelistForm) this.elWhitelistForm.removeEventListener('submit', this._onWhitelistSubmit);
       if (this.elInput) this.elInput.removeEventListener('keydown', this._onInputKeyDown);
     }
   }

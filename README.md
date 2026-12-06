@@ -1,25 +1,32 @@
 # RG Family Hub — Minecraft Server Dashboard & Hub Card
 
-Dedicated **Minecraft Server** dashboard card and standalone web UI for the **RG Family Hub**, designed to connect to your local Node.js Minecraft Server Bridge (`mc-bridge.js`) running on port `3005`.
+Dedicated **Vanilla Minecraft Server • Java 26.2** dashboard card and standalone web UI for the **RG Family Hub**, designed to connect to your local Node.js Minecraft Server Bridge (`mc-bridge.js`) running on port `3005`.
 
 Matches the RG Family Hub dark theme (`#12141a` background, `#1c202a` card surface, `#2e3546` borders, `#38bdf8` accent, `#34d399` online green, `#f87171` offline red).
 
 ## Features
 
-- **Live Status Badge & Conditional Controls**
-  - WebSocket-driven `ONLINE` (green) / `OFFLINE` (red) badge with live bridge connection status and automatic reconnect.
-  - **Start Server** (`POST /api/mc/start`) and **Graceful Stop** (`POST /api/mc/stop`) buttons enabled/disabled automatically based on current server state.
+- **Server Version Header & Live Status Badge**
+  - Displays `Vanilla Minecraft Server • Java 26.2` alongside a WebSocket-driven `ONLINE` (green) / `OFFLINE` (red) status badge and automatic reconnect.
+  - **Start Server** (`POST /api/mc/start`) and **Graceful Stop** (`POST /api/mc/stop`) buttons enable/disable automatically based on current server state.
+- **Dynamic RAM Allocation Selector**
+  - Dropdown next to **Start Server**: `4 GB`, `6 GB (Default)`, `8 GB`, `10 GB`, `12 GB`.
+  - Loads current allocation via `GET /api/mc/ram` from `run.bat` and updates `-Xms`/`-Xmx` via `POST /api/mc/ram` (disabled while server is `ONLINE`, and rejected with HTTP `400` server-side if online).
+- **Connection Info Bar with Hidden Eye Toggle**
+  - Displays a masked **Server Address** (`••••••••••••••••`) by default with an **Eye** reveal/hide toggle and a one-click **Copy** button.
+  - Configure via `data-server-address="..."` on `<section class="mc-card">` or `window.MC_BRIDGE_CONFIG.serverAddress` (defaults to `mc.rgfamily.app`).
 - **Live Streaming Console (Terminal View)**
   - Fixed-height (`340px`) dark monospace terminal container.
-  - Renders initial backlog lines (`history` payload) and streams live `stdout` / `stderr` lines (`log` payload) with auto-scroll and smart scroll pinning (`Jump to latest ↓` when scrolled up).
-  - **Clear Console** button empties the view locally.
+  - Loads initial backlog (`history` payload), appends live `stdout`/`stderr` (`log` payload) with auto-scroll and smart scroll pinning (`Jump to latest ↓`), and includes **Clear Console**.
 - **Remote Command Input**
-  - Submit commands with **Enter** or **Send** (`POST /api/mc/command` with `{ "command": "..." }`).
-  - Supports **Up / Down** arrow keys for local command history.
+  - Submit commands with **Enter** or **Send** (`POST /api/mc/command` with `{ "command": "..." }`), with **Up / Down** arrow history.
+- **Collapsible Whitelist Manager (Mojang UUID Lookup)**
+  - Lists players from `whitelist.json` (`GET /api/mc/whitelist`) as removable chips.
+  - Adds players (`POST /api/mc/whitelist` with `{ "username": "..." }`) by querying `https://api.mojang.com/users/profiles/minecraft/<username>`, formatting the UUID as `8-4-4-4-12`, saving `{ uuid, name }` to `whitelist.json`, and piping `whitelist reload` via stdin when online.
+  - Removes players (`DELETE /api/mc/whitelist/:name`) and triggers `whitelist reload` if online.
 - **Automatic Local vs. Remote (`rgfamily.app`) Endpoint Detection**
   - On `localhost` / `127.0.0.1` / `file://`: connects directly to `http://localhost:3005` and `ws://localhost:3005`.
-  - On remote HTTPS hosts (e.g., `https://rgfamily.app`): automatically switches to same-origin relative paths (`/api/mc/*`) and `wss://<host>/ws/mc` so browsers avoid mixed-content and CORS errors.
-  - Optional overrides via `data-api-base`, `data-ws-url`, `data-ws-path`, or `window.MC_BRIDGE_CONFIG`.
+  - On remote HTTPS hosts (e.g., `https://rgfamily.app`): automatically switches to same-origin `/api/mc/*` and `wss://<host>/ws/mc`.
 
 ---
 
@@ -31,12 +38,11 @@ npm start
 ```
 
 - Opens on `http://localhost:3006` by default (override via `PORT` in `.env`).
-- Includes a built-in HTTP (`/api/mc/*`) and WebSocket (`/ws/mc` & `/`) reverse proxy to `BRIDGE_URL` (default `http://localhost:3005`).
+- Proxies `/api/mc/*` and `/ws/mc` to `BRIDGE_URL` (default `http://localhost:3005`).
+- Optionally set `MC_SERVER_DIR` in `.env` if you want `server.js` itself to read/write `run.bat` and `whitelist.json` directly instead of proxying `/api/mc/ram` and `/api/mc/whitelist` to `mc-bridge.js`.
 - Windows shortcut: double-click `start.bat` (compatible with `website_launch.bat`).
 
 ### Testing Without a Live Minecraft Server
-
-Run the included mock bridge in one terminal and the dashboard in another:
 
 ```bash
 npm run mock-bridge   # Starts simulated mc-bridge on port 3005
@@ -51,31 +57,39 @@ npm test
 
 ---
 
-## Option 2: Drop Into Your `rgfamily` Hub Dashboard
+## Option 2: Drop Into Your `rgfamily` Hub & `mc-bridge.js`
 
 1. Copy the scoped card assets into your hub's static directory:
    - `public/css/mc-card.css` -> `<hub>/public/css/mc-card.css`
    - `public/js/mc-card.js` -> `<hub>/public/js/mc-card.js`
-2. Add the stylesheet in your hub dashboard's `<head>`:
+2. Include the stylesheet in your hub's `<head>`:
    ```html
    <link rel="stylesheet" href="/css/mc-card.css" />
    ```
-3. Paste the `<section class="mc-card" data-mc-card>...</section>` markup from [`hub-integration/mc-card-snippet.html`](hub-integration/mc-card-snippet.html) into your hub dashboard alongside Idler1, Scrapple, and Calendar.
+3. Paste `<section class="mc-card" ...>` from [`hub-integration/mc-card-snippet.html`](hub-integration/mc-card-snippet.html) into your hub dashboard (updating `data-server-address="..."` to your server host/IP).
 4. Load the controller before `</body>`:
    ```html
    <script src="/js/mc-card.js"></script>
    ```
-5. **For remote access over `https://rgfamily.app`**: attach [`hub-integration/hub-proxy-snippet.js`](hub-integration/hub-proxy-snippet.js) to your hub's Express `server.js` so `/api/mc/*` and `/ws/mc` proxy to `http://localhost:3005`.
+5. **For remote access over `https://rgfamily.app`**: attach [`hub-integration/hub-proxy-snippet.js`](hub-integration/hub-proxy-snippet.js) to your hub's Express `server.js`.
+6. **To add `/api/mc/ram` and `/api/mc/whitelist` to your local `mc-bridge.js`**: attach [`hub-integration/mc-bridge-routes-snippet.js`](hub-integration/mc-bridge-routes-snippet.js) (alongside `lib/mc-server-files.js`).
 
 ---
 
-## Expected `mc-bridge.js` Protocol
+## Bridge API Protocol
 
-- **HTTP Endpoints**:
+- **Lifecycle & Console**:
   - `POST /api/mc/start`
   - `POST /api/mc/stop`
-  - `POST /api/mc/command` with JSON body `{ "command": "..." }`
-- **WebSocket JSON Payloads** (flexible key parsing):
-  - Status: `{ "type": "status", "status": "online" | "offline" }` (also accepts `online: true|false` or `running: true|false`)
-  - History: `{ "type": "history", "lines": ["..."] }` (also accepts `data`, `logs`, or `history` arrays/strings)
-  - Live log: `{ "type": "log", "line": "...", "stream": "stdout" | "stderr" }` (also accepts `data`, `message`, or `text`)
+  - `POST /api/mc/command` (`{ "command": "..." }`)
+- **Dynamic RAM (`run.bat`)**:
+  - `GET /api/mc/ram` -> `{ "ok": true, "ram": "6G", "options": ["4G", "6G", "8G", "10G", "12G"] }`
+  - `POST /api/mc/ram` (`{ "ram": "8G" }`) -> updates `-Xms` and `-Xmx` in `run.bat` (returns `400` if online)
+- **Whitelist (`whitelist.json` + Mojang API)**:
+  - `GET /api/mc/whitelist` -> `{ "ok": true, "whitelist": [{ "uuid": "...", "name": "..." }] }`
+  - `POST /api/mc/whitelist` (`{ "username": "..." }`) -> looks up Mojang UUID, formats `8-4-4-4-12`, saves to `whitelist.json`, runs `whitelist reload` if online
+  - `DELETE /api/mc/whitelist/:name` -> removes entry from `whitelist.json`, runs `whitelist reload` if online
+- **WebSocket Payloads**:
+  - `{ "type": "status", "status": "online" | "offline" }`
+  - `{ "type": "history", "lines": ["..."] }`
+  - `{ "type": "log", "line": "...", "stream": "stdout" | "stderr" }`

@@ -8,9 +8,19 @@ const path = require('path');
 const express = require('express');
 const cors = require('cors');
 const { WebSocketServer, WebSocket } = require('ws');
+const {
+  ALLOWED_RAM_OPTIONS,
+  DEFAULT_RAM,
+  readRamFromRunBat,
+  updateRamInRunBat,
+  readWhitelist,
+  addWhitelistPlayer,
+  removeWhitelistPlayer,
+} = require('./lib/mc-server-files');
 
 const PORT = Number(process.env.PORT) || 3006;
 const BRIDGE_URL = (process.env.BRIDGE_URL || 'http://localhost:3005').replace(/\/+$/, '');
+const MC_SERVER_DIR = process.env.MC_SERVER_DIR ? path.resolve(process.env.MC_SERVER_DIR) : '';
 const parsedBridge = new URL(BRIDGE_URL);
 const BRIDGE_WS_URL = `${parsedBridge.protocol === 'https:' ? 'wss:' : 'ws:'}//${parsedBridge.host}`;
 
@@ -28,8 +38,123 @@ app.get('/api/health', (_req, res) => {
     ok: true,
     service: 'rg-family-mc-bridge-ui',
     bridgeUrl: BRIDGE_URL,
+    localFileManagement: Boolean(MC_SERVER_DIR),
   });
 });
+
+// ---------------------------------------------------------------------------
+// Optional Direct File Management (when MC_SERVER_DIR is set in .env)
+// When unset, /api/mc/ram and /api/mc/whitelist proxy directly to BRIDGE_URL.
+// ---------------------------------------------------------------------------
+
+let trackedBridgeOnline = false;
+
+function trackBridgeStatusFromMessage(raw) {
+  try {
+    const payload = JSON.parse(raw.toString());
+    if (!payload || typeof payload !== 'object') return;
+    if (typeof payload.online === 'boolean') {
+      trackedBridgeOnline = payload.online;
+    } else if (typeof payload.running === 'boolean') {
+      trackedBridgeOnline = payload.running;
+    } else if (typeof payload.status === 'string') {
+      const s = payload.status.toLowerCase();
+      if (s === 'online' || s === 'running') trackedBridgeOnline = true;
+      if (s === 'offline' || s === 'stopped') trackedBridgeOnline = false;
+    }
+  } catch (_err) {
+    // Ignore non-JSON frames
+  }
+}
+
+async function tryReloadWhitelistOnBridge() {
+  if (!trackedBridgeOnline) return false;
+  try {
+    const res = await fetch(`${BRIDGE_URL}/api/mc/command`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ command: 'whitelist reload' }),
+    });
+    return res.ok;
+  } catch (_err) {
+    return false;
+  }
+}
+
+if (MC_SERVER_DIR) {
+  const runBatPath = path.join(MC_SERVER_DIR, 'run.bat');
+  const whitelistPath = path.join(MC_SERVER_DIR, 'whitelist.json');
+  const jsonParser = express.json();
+
+  app.get('/api/mc/ram', async (_req, res) => {
+    try {
+      const ram = await readRamFromRunBat(runBatPath, DEFAULT_RAM);
+      res.json({ ok: true, ram, options: ALLOWED_RAM_OPTIONS });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  app.post('/api/mc/ram', jsonParser, async (req, res) => {
+    if (trackedBridgeOnline) {
+      return res.status(400).json({
+        ok: false,
+        error: 'Cannot change RAM allocation while the server is online. Stop the server first.',
+      });
+    }
+    try {
+      const ram = await updateRamInRunBat(runBatPath, req.body?.ram);
+      res.json({ ok: true, ram, message: `RAM updated to ${ram}` });
+    } catch (err) {
+      res.status(err.statusCode || 500).json({ ok: false, error: err.message });
+    }
+  });
+
+  app.get('/api/mc/whitelist', async (_req, res) => {
+    try {
+      const whitelist = await readWhitelist(whitelistPath);
+      res.json({ ok: true, whitelist });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  app.post('/api/mc/whitelist', jsonParser, async (req, res) => {
+    try {
+      const { player, whitelist } = await addWhitelistPlayer(whitelistPath, req.body?.username);
+      const reloaded = await tryReloadWhitelistOnBridge();
+      res.status(201).json({
+        ok: true,
+        player,
+        whitelist,
+        reloaded,
+        message: reloaded
+          ? `Added ${player.name} and reloaded whitelist.`
+          : `Added ${player.name} to whitelist.`,
+      });
+    } catch (err) {
+      res.status(err.statusCode || 500).json({ ok: false, error: err.message });
+    }
+  });
+
+  app.delete('/api/mc/whitelist/:name', async (req, res) => {
+    try {
+      const { removed, whitelist } = await removeWhitelistPlayer(whitelistPath, req.params.name);
+      const reloaded = await tryReloadWhitelistOnBridge();
+      res.json({
+        ok: true,
+        removed,
+        whitelist,
+        reloaded,
+        message: reloaded
+          ? `Removed ${removed.name} and reloaded whitelist.`
+          : `Removed ${removed.name} from whitelist.`,
+      });
+    } catch (err) {
+      res.status(err.statusCode || 500).json({ ok: false, error: err.message });
+    }
+  });
+}
 
 // ---------------------------------------------------------------------------
 // HTTP Proxy: /api/mc/* -> BRIDGE_URL/api/mc/*
@@ -76,7 +201,11 @@ app.use('/api/mc', (req, res) => {
     }
   });
 
-  req.pipe(proxyReq);
+  if (req.readableEnded || ['GET', 'HEAD', 'DELETE'].includes(req.method)) {
+    proxyReq.end();
+  } else {
+    req.pipe(proxyReq);
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -105,6 +234,9 @@ server.on('upgrade', (req, socket, head) => {
     });
 
     upstreamWs.on('message', (data, isBinary) => {
+      if (!isBinary) {
+        trackBridgeStatusFromMessage(data);
+      }
       if (clientWs.readyState === WebSocket.OPEN) {
         clientWs.send(data, { binary: isBinary });
       }
@@ -150,6 +282,9 @@ if (require.main === module) {
   server.listen(PORT, () => {
     console.log(`[MC Bridge UI] Dashboard listening on http://localhost:${PORT}`);
     console.log(`[MC Bridge UI] Proxying /api/mc/* and /ws/mc -> ${BRIDGE_URL}`);
+    if (MC_SERVER_DIR) {
+      console.log(`[MC Bridge UI] Direct run.bat & whitelist.json dir: ${MC_SERVER_DIR}`);
+    }
   });
 }
 

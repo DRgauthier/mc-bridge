@@ -2,19 +2,61 @@
 
 /**
  * Local Mock Minecraft Server Bridge (port 3005)
- * Simulates mc-bridge.js HTTP endpoints (/api/mc/start, /api/mc/stop,
- * /api/mc/command) and WebSocket payloads (status, history, log) so the
- * dashboard card can be developed and tested without a Java Minecraft server.
+ * Simulates mc-bridge.js HTTP endpoints:
+ *   - POST   /api/mc/start
+ *   - POST   /api/mc/stop
+ *   - POST   /api/mc/command
+ *   - GET    /api/mc/ram
+ *   - POST   /api/mc/ram
+ *   - GET    /api/mc/whitelist
+ *   - POST   /api/mc/whitelist
+ *   - DELETE /api/mc/whitelist/:name
+ * Plus WebSocket payloads (status, history, log) so the dashboard card can be
+ * developed and tested without running a Java Minecraft server.
  */
 
+const fs = require('fs');
 const http = require('http');
+const os = require('os');
+const path = require('path');
 const express = require('express');
 const cors = require('cors');
 const { WebSocketServer, WebSocket } = require('ws');
+const {
+  ALLOWED_RAM_OPTIONS,
+  DEFAULT_RAM,
+  readRamFromRunBat,
+  updateRamInRunBat,
+  readWhitelist,
+  addWhitelistPlayer,
+  removeWhitelistPlayer,
+} = require('../lib/mc-server-files');
 
 const PORT = Number(process.env.MOCK_BRIDGE_PORT) || 3005;
 
-function createMockBridge(port = PORT) {
+function createMockBridge(port = PORT, options = {}) {
+  const serverDir =
+    options.serverDir ||
+    process.env.MC_SERVER_DIR ||
+    fs.mkdtempSync(path.join(os.tmpdir(), 'mc-bridge-mock-'));
+  const fetchImpl = options.fetchImpl || global.fetch;
+
+  const runBatPath = path.join(serverDir, 'run.bat');
+  const whitelistPath = path.join(serverDir, 'whitelist.json');
+
+  // Seed default run.bat and whitelist.json if absent in the mock directory
+  if (!fs.existsSync(runBatPath)) {
+    fs.mkdirSync(serverDir, { recursive: true });
+    fs.writeFileSync(
+      runBatPath,
+      `@echo off\r\njava -Xms${DEFAULT_RAM} -Xmx${DEFAULT_RAM} -jar server.jar nogui\r\n`,
+      'utf8'
+    );
+  }
+  if (!fs.existsSync(whitelistPath)) {
+    fs.writeFileSync(whitelistPath, '[]\n', 'utf8');
+  }
+
   const app = express();
   app.use(cors());
   app.use(express.json());
@@ -22,7 +64,7 @@ function createMockBridge(port = PORT) {
   let online = false;
   const history = [
     '[08:00:01] [MC-Bridge/INFO]: Minecraft Server Bridge initialized on port ' + port,
-    '[08:00:01] [MC-Bridge/INFO]: Ready for Start Server command.',
+    '[08:00:01] [MC-Bridge/INFO]: Vanilla Minecraft Server • Java 26.2 ready.',
   ];
 
   const server = http.createServer(app);
@@ -48,21 +90,42 @@ function createMockBridge(port = PORT) {
     return now.toTimeString().slice(0, 8);
   }
 
+  function pipeStdinCommand(command) {
+    if (!online) return false;
+    pushLog(`> ${command}`);
+    if (command.toLowerCase() === 'whitelist reload') {
+      pushLog(`[${timestamp()}] [Server thread/INFO]: Reloaded the whitelist`);
+    } else if (command.toLowerCase() === 'list') {
+      pushLog(`[${timestamp()}] [Server thread/INFO]: There are 2 of a max of 20 players online: Steve, Alex`);
+    } else if (command.toLowerCase().startsWith('say ')) {
+      pushLog(`[${timestamp()}] [Server thread/INFO]: [Server] ${command.slice(4)}`);
+    } else if (command.toLowerCase() === 'warn-test') {
+      pushLog(`[${timestamp()}] [Server thread/WARN]: Can't keep up! Is the server overloaded?`);
+    } else if (command.toLowerCase() === 'err-test') {
+      pushLog(`[${timestamp()}] [Server thread/ERROR]: Simulated stderr error line`, 'stderr');
+    } else {
+      pushLog(`[${timestamp()}] [Server thread/INFO]: Executed command "${command}"`);
+    }
+    return true;
+  }
+
   wss.on('connection', (ws) => {
     ws.send(JSON.stringify({ type: 'status', status: online ? 'online' : 'offline', online }));
     ws.send(JSON.stringify({ type: 'history', lines: history }));
   });
 
-  app.post('/api/mc/start', (_req, res) => {
+  app.post('/api/mc/start', async (_req, res) => {
     if (online) {
       return res.status(409).json({ ok: false, error: 'Server is already online.' });
     }
+    const ram = await readRamFromRunBat(runBatPath, DEFAULT_RAM);
     online = true;
     broadcast({ type: 'status', status: 'online', online: true });
-    pushLog(`[${timestamp()}] [Server thread/INFO]: Starting minecraft server version 1.21.4`);
+    pushLog(`[${timestamp()}] [MC-Bridge/INFO]: Launching run.bat with -Xms${ram} -Xmx${ram}`);
+    pushLog(`[${timestamp()}] [Server thread/INFO]: Starting Vanilla Minecraft Server (Java 26.2)`);
     pushLog(`[${timestamp()}] [Server thread/INFO]: Loading properties and preparing level "world"`);
     pushLog(`[${timestamp()}] [Server thread/INFO]: Done (1.42s)! For help, type "help"`);
-    return res.json({ ok: true, status: 'online', message: 'Minecraft server started.' });
+    return res.json({ ok: true, status: 'online', ram, message: 'Minecraft server started.' });
   });
 
   app.post('/api/mc/stop', (_req, res) => {
@@ -85,28 +148,94 @@ function createMockBridge(port = PORT) {
     if (!online) {
       return res.status(409).json({ ok: false, error: 'Cannot run command while server is offline.' });
     }
-    pushLog(`> ${command}`);
-    if (command.toLowerCase() === 'list') {
-      pushLog(`[${timestamp()}] [Server thread/INFO]: There are 2 of a max of 20 players online: Steve, Alex`);
-    } else if (command.toLowerCase().startsWith('say ')) {
-      pushLog(`[${timestamp()}] [Server thread/INFO]: [Server] ${command.slice(4)}`);
-    } else if (command.toLowerCase() === 'warn-test') {
-      pushLog(`[${timestamp()}] [Server thread/WARN]: Can't keep up! Is the server overloaded?`);
-    } else if (command.toLowerCase() === 'err-test') {
-      pushLog(`[${timestamp()}] [Server thread/ERROR]: Simulated stderr error line`, 'stderr');
-    } else {
-      pushLog(`[${timestamp()}] [Server thread/INFO]: Executed command "${command}"`);
-    }
+    pipeStdinCommand(command);
     return res.json({ ok: true, command });
   });
 
-  return { app, server, wss };
+  // Dynamic RAM Allocation endpoints
+  app.get('/api/mc/ram', async (_req, res) => {
+    try {
+      const ram = await readRamFromRunBat(runBatPath, DEFAULT_RAM);
+      return res.json({ ok: true, ram, options: ALLOWED_RAM_OPTIONS });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  app.post('/api/mc/ram', async (req, res) => {
+    if (online) {
+      return res.status(400).json({
+        ok: false,
+        error: 'Cannot change RAM allocation while the server is online. Stop the server first.',
+      });
+    }
+    try {
+      const updatedRam = await updateRamInRunBat(runBatPath, req.body?.ram);
+      pushLog(`[${timestamp()}] [MC-Bridge/INFO]: Updated run.bat memory flags to -Xms${updatedRam} -Xmx${updatedRam}`);
+      return res.json({ ok: true, ram: updatedRam, message: `RAM updated to ${updatedRam}` });
+    } catch (err) {
+      return res.status(err.statusCode || 500).json({ ok: false, error: err.message });
+    }
+  });
+
+  // Whitelist Management endpoints
+  app.get('/api/mc/whitelist', async (_req, res) => {
+    try {
+      const whitelist = await readWhitelist(whitelistPath);
+      return res.json({ ok: true, whitelist });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  app.post('/api/mc/whitelist', async (req, res) => {
+    try {
+      const { player, whitelist } = await addWhitelistPlayer(
+        whitelistPath,
+        req.body?.username,
+        fetchImpl
+      );
+      const reloaded = pipeStdinCommand('whitelist reload');
+      return res.status(201).json({
+        ok: true,
+        player,
+        whitelist,
+        reloaded,
+        message: reloaded
+          ? `Added ${player.name} and reloaded whitelist.`
+          : `Added ${player.name} to whitelist.`,
+      });
+    } catch (err) {
+      return res.status(err.statusCode || 500).json({ ok: false, error: err.message });
+    }
+  });
+
+  app.delete('/api/mc/whitelist/:name', async (req, res) => {
+    try {
+      const { removed, whitelist } = await removeWhitelistPlayer(whitelistPath, req.params.name);
+      const reloaded = pipeStdinCommand('whitelist reload');
+      return res.json({
+        ok: true,
+        removed,
+        whitelist,
+        reloaded,
+        message: reloaded
+          ? `Removed ${removed.name} and reloaded whitelist.`
+          : `Removed ${removed.name} from whitelist.`,
+      });
+    } catch (err) {
+      return res.status(err.statusCode || 500).json({ ok: false, error: err.message });
+    }
+  });
+
+  return { app, server, wss, serverDir, runBatPath, whitelistPath };
 }
 
 if (require.main === module) {
-  const { server } = createMockBridge(PORT);
+  const { server, serverDir } = createMockBridge(PORT);
   server.listen(PORT, () => {
     console.log(`[Mock MC-Bridge] Listening on http://localhost:${PORT} (WS: ws://localhost:${PORT})`);
+    console.log(`[Mock MC-Bridge] Mock server files: ${serverDir}`);
   });
 }
 

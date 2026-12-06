@@ -6,9 +6,9 @@
   <meta name="theme-color" content="#12141a" />
   <meta
     name="description"
-    content="RG Family Hub — Minecraft Server live console, status indicator, and remote command dashboard."
+    content="RG Family Hub — Vanilla Minecraft Server (Java 26.2) live console, RAM allocation, whitelist manager, and remote command dashboard."
   />
-  <title>Minecraft Server — RG Family Hub</title>
+  <title>Vanilla Minecraft Server — RG Family Hub</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link
@@ -40,7 +40,7 @@
 
     <main class="hub-main">
       <!-- Dedicated Minecraft Server Card -->
-      <section class="mc-card" data-mc-card aria-label="Minecraft Server">
+      <section class="mc-card" data-mc-card data-server-address="mc.rgfamily.app" aria-label="Minecraft Server">
         <div class="mc-card__header">
           <div class="mc-card__identity">
             <div class="mc-card__icon" aria-hidden="true">
@@ -51,7 +51,10 @@
               </svg>
             </div>
             <div class="mc-card__titles">
-              <h2 class="mc-card__title">Minecraft Server</h2>
+              <div class="mc-card__title-row">
+                <h2 class="mc-card__title">Minecraft Server</h2>
+                <span class="mc-card__version">Vanilla Minecraft Server &bull; Java 26.2</span>
+              </div>
               <span class="mc-card__subtitle">
                 <span class="mc-card__ws-dot" data-mc-ws-dot data-state="reconnecting"></span>
                 <span data-mc-ws-label>Connecting to bridge...</span>
@@ -66,7 +69,43 @@
         </div>
 
         <div class="mc-card__body">
-          <!-- Server Lifecycle Controls -->
+          <!-- Connection Info Bar with Hidden Eye Toggle -->
+          <div class="mc-connection" aria-label="Server connection address">
+            <div class="mc-connection__info">
+              <span class="mc-connection__label">Server Address</span>
+              <code class="mc-connection__value" data-mc-address-value data-masked="true">&bull;&bull;&bull;&bull;&bull;&bull;&bull;&bull;&bull;&bull;&bull;&bull;&bull;&bull;&bull;&bull;</code>
+            </div>
+
+            <div class="mc-connection__actions">
+              <button
+                type="button"
+                class="mc-btn mc-btn--icon"
+                data-mc-address-toggle
+                aria-pressed="false"
+                aria-label="Reveal server address"
+                title="Reveal server address"
+              >
+                <svg data-mc-eye-open width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path>
+                  <circle cx="12" cy="12" r="3"></circle>
+                </svg>
+                <svg data-mc-eye-closed width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" hidden>
+                  <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"></path>
+                  <line x1="1" y1="1" x2="23" y2="23"></line>
+                </svg>
+              </button>
+
+              <button type="button" class="mc-btn mc-btn--subtle" data-mc-address-copy>
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+                  <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+                </svg>
+                <span data-mc-address-copy-label>Copy</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- Server Lifecycle Controls & Dynamic RAM Selector -->
           <div class="mc-card__controls">
             <div class="mc-card__actions">
               <button type="button" class="mc-btn mc-btn--start" data-mc-start>
@@ -75,6 +114,17 @@
                 </svg>
                 <span>Start Server</span>
               </button>
+
+              <label class="mc-ram-control" data-mc-ram-wrap data-disabled="false">
+                <span class="mc-ram-control__label">RAM</span>
+                <select class="mc-ram-select" data-mc-ram aria-label="Allocated server RAM">
+                  <option value="4G">4 GB</option>
+                  <option value="6G" selected>6 GB (Default)</option>
+                  <option value="8G">8 GB</option>
+                  <option value="10G">10 GB</option>
+                  <option value="12G">12 GB</option>
+                </select>
+              </label>
 
               <button type="button" class="mc-btn mc-btn--stop" data-mc-stop disabled>
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
@@ -132,6 +182,47 @@
               Send
             </button>
           </form>
+
+          <!-- Collapsible Whitelist Manager -->
+          <details class="mc-whitelist">
+            <summary class="mc-whitelist__summary">
+              <span class="mc-whitelist__summary-left">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"></path>
+                  <circle cx="9" cy="7" r="4"></circle>
+                  <path d="M23 21v-2a4 4 0 0 0-3-3.87"></path>
+                  <path d="M16 3.13a4 4 0 0 1 0 7.75"></path>
+                </svg>
+                <span>Whitelist Manager</span>
+                <span class="mc-whitelist__count" data-mc-whitelist-count>0 players</span>
+              </span>
+              <svg class="mc-whitelist__chevron" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="6 9 12 15 18 9"></polyline>
+              </svg>
+            </summary>
+
+            <div class="mc-whitelist__content">
+              <form class="mc-whitelist__form" data-mc-whitelist-form autocomplete="off">
+                <input
+                  type="text"
+                  class="mc-whitelist__input"
+                  data-mc-whitelist-input
+                  placeholder="Minecraft username (Mojang UUID lookup)..."
+                  aria-label="Minecraft username to whitelist"
+                  maxlength="16"
+                />
+                <button type="submit" class="mc-btn mc-btn--send" data-mc-whitelist-add>
+                  Add Player
+                </button>
+              </form>
+
+              <div class="mc-whitelist__feedback" data-mc-whitelist-feedback role="status" aria-live="polite"></div>
+
+              <div class="mc-whitelist__chips" data-mc-whitelist-chips aria-label="Whitelisted players">
+                <span class="mc-whitelist__empty">No whitelisted players yet.</span>
+              </div>
+            </div>
+          </details>
         </div>
       </section>
     </main>

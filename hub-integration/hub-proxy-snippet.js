@@ -79,7 +79,7 @@ function attachMcBridgeProxy(app, httpServer, bridgeUrl = 'http://localhost:3005
 
     if (serializedBody) {
       proxyReq.end(serializedBody);
-    } else if (req.readableEnded) {
+    } else if (req.readableEnded || ['GET', 'HEAD', 'DELETE'].includes(req.method)) {
       proxyReq.end();
     } else {
       req.pipe(proxyReq);
