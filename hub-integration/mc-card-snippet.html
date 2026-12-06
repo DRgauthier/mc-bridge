@@ -1,0 +1,110 @@
+<!-- =========================================================================
+     RG Family Hub — Drop-in Minecraft Server Card Snippet
+     1. Copy public/css/mc-card.css and public/js/mc-card.js into your hub's
+        public assets folder (e.g. public/css/mc-card.css & public/js/mc-card.js).
+     2. Include the stylesheet in your hub's <head>:
+          <link rel="stylesheet" href="/css/mc-card.css" />
+     3. Paste the <section class="mc-card" ...> block below into your hub
+        dashboard grid alongside Idler1, Scrapple, and Calendar.
+     4. Include the script before </body>:
+          <script src="/js/mc-card.js"></script>
+
+     Endpoint auto-detection:
+       - On localhost / 127.0.0.1 / file://  -> http://localhost:3005 & ws://localhost:3005
+       - On https://rgfamily.app (remote)    -> /api/mc/* & wss://rgfamily.app/ws/mc
+         (Pair with hub-integration/hub-proxy-snippet.js in your hub server.js)
+       - Optional overrides: add data-api-base="..." and/or data-ws-url="..."
+         directly on the <section class="mc-card"> element.
+     ========================================================================= -->
+
+<section class="mc-card" data-mc-card aria-label="Minecraft Server">
+  <div class="mc-card__header">
+    <div class="mc-card__identity">
+      <div class="mc-card__icon" aria-hidden="true">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"></path>
+          <polyline points="3.27 6.96 12 12.01 20.73 6.96"></polyline>
+          <line x1="12" y1="22.08" x2="12" y2="12"></line>
+        </svg>
+      </div>
+      <div class="mc-card__titles">
+        <h2 class="mc-card__title">Minecraft Server</h2>
+        <span class="mc-card__subtitle">
+          <span class="mc-card__ws-dot" data-mc-ws-dot data-state="reconnecting"></span>
+          <span data-mc-ws-label>Connecting to bridge...</span>
+        </span>
+      </div>
+    </div>
+
+    <div class="mc-card__badge" data-mc-badge data-status="offline" role="status" aria-live="polite">
+      <span class="mc-card__badge-dot" aria-hidden="true"></span>
+      <span data-mc-badge-text>OFFLINE</span>
+    </div>
+  </div>
+
+  <div class="mc-card__body">
+    <div class="mc-card__controls">
+      <div class="mc-card__actions">
+        <button type="button" class="mc-btn mc-btn--start" data-mc-start>
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <polygon points="6 4 20 12 6 20 6 4"></polygon>
+          </svg>
+          <span>Start Server</span>
+        </button>
+
+        <button type="button" class="mc-btn mc-btn--stop" data-mc-stop disabled>
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <rect x="5" y="5" width="14" height="14" rx="2"></rect>
+          </svg>
+          <span>Graceful Stop</span>
+        </button>
+      </div>
+
+      <div class="mc-card__feedback" data-mc-feedback role="status" aria-live="polite"></div>
+    </div>
+
+    <div class="mc-terminal">
+      <div class="mc-terminal__bar">
+        <span class="mc-terminal__label">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="4 17 10 11 4 5"></polyline>
+            <line x1="12" y1="19" x2="20" y2="19"></line>
+          </svg>
+          <span>Live Console</span>
+          <span class="mc-terminal__count" data-mc-line-count>0 lines</span>
+        </span>
+
+        <button type="button" class="mc-btn mc-btn--ghost" data-mc-clear>
+          Clear Console
+        </button>
+      </div>
+
+      <div class="mc-terminal__viewport" data-mc-console role="log" aria-live="off" aria-label="Minecraft server console output">
+        <div class="mc-terminal__empty" data-mc-empty>
+          Waiting for console output...
+        </div>
+      </div>
+
+      <button type="button" class="mc-terminal__jump" data-mc-jump hidden>
+        Jump to latest &darr;
+      </button>
+    </div>
+
+    <form class="mc-command-form" data-mc-form autocomplete="off">
+      <div class="mc-command-input-wrap" data-mc-input-wrap data-disabled="true">
+        <span class="mc-command-prompt" aria-hidden="true">&gt;</span>
+        <input
+          type="text"
+          class="mc-command-input"
+          data-mc-input
+          placeholder="Server must be online to send commands..."
+          aria-label="Minecraft server command"
+          disabled
+        />
+      </div>
+      <button type="submit" class="mc-btn mc-btn--send" data-mc-send disabled>
+        Send
+      </button>
+    </form>
+  </div>
+</section>

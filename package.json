@@ -1,0 +1,18 @@
+{
+  "name": "rg-family-mc-bridge-ui",
+  "version": "1.0.0",
+  "description": "Minecraft Server dashboard card and standalone web UI for the RG Family Hub (connects to mc-bridge.js on port 3005)",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js",
+    "mock-bridge": "node scripts/mock-bridge.js",
+    "test": "node test/verify.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "ws": "^8.18.0"
+  }
+}
