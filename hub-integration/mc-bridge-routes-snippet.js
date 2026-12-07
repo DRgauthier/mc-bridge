@@ -5,11 +5,12 @@
  *
  * Usage inside Documents/rgfamily_web/Minecraft Server Bridge/mc-bridge.js:
  *
- *   const { attachMcManagementRoutes } = require('./mc-bridge-routes-snippet');
+ *   const { attachMcManagementRoutes, startMetricsBroadcast } = require('./mc-bridge-routes-snippet');
  *
  *   attachMcManagementRoutes(app, {
  *     serverDir: MC_SERVER_DIR,           // Folder containing run.bat & whitelist.json
  *     isOnline: () => Boolean(mcProcess), // Returns true when Minecraft is running
+ *     getProcessPid: () => mcProcess?.pid || null, // Optional: spawned run.bat or java PID
  *     sendStdin: (cmd) => {
  *       if (mcProcess && mcProcess.stdin && !mcProcess.stdin.destroyed) {
  *         mcProcess.stdin.write(`${cmd}\n`);
@@ -17,6 +18,14 @@
  *       }
  *       return false;
  *     },
+ *   });
+ *
+ *   // Optional: push live Minecraft RAM telemetry over WebSocket every 3 seconds
+ *   startMetricsBroadcast({
+ *     broadcast,
+ *     serverDir: MC_SERVER_DIR,
+ *     isOnline: () => Boolean(mcProcess),
+ *     getProcessPid: () => mcProcess?.pid || null,
  *   });
  */
 
@@ -30,8 +39,12 @@ const {
   addWhitelistPlayer,
   removeWhitelistPlayer,
 } = require('../lib/mc-server-files');
+const { createMemorySampler } = require('../lib/mc-metrics');
 
-function attachMcManagementRoutes(app, { serverDir, isOnline, sendStdin, fetchImpl = global.fetch }) {
+function attachMcManagementRoutes(
+  app,
+  { serverDir, isOnline, getProcessPid, getProcess, sendStdin, fetchImpl = global.fetch }
+) {
   if (!serverDir) {
     throw new Error('attachMcManagementRoutes requires options.serverDir');
   }
@@ -40,10 +53,40 @@ function attachMcManagementRoutes(app, { serverDir, isOnline, sendStdin, fetchIm
   const whitelistPath = path.join(serverDir, 'whitelist.json');
 
   const checkOnline = () => Boolean(typeof isOnline === 'function' ? isOnline() : false);
+  const resolvePid = () => {
+    if (typeof getProcessPid === 'function') return getProcessPid() || null;
+    if (typeof getProcess === 'function') return getProcess()?.pid || null;
+    return null;
+  };
   const reloadWhitelistIfOnline = () => {
     if (!checkOnline() || typeof sendStdin !== 'function') return false;
     return Boolean(sendStdin('whitelist reload'));
   };
+
+  const sampleMemory = createMemorySampler(() => ({
+    pid: resolvePid(),
+    serverDir,
+    runBatPath,
+    online: checkOnline(),
+  }));
+
+  // GET /api/mc/metrics
+  app.get('/api/mc/metrics', async (_req, res) => {
+    try {
+      const [ram, memory] = await Promise.all([
+        readRamFromRunBat(runBatPath, DEFAULT_RAM),
+        sampleMemory(),
+      ]);
+      res.json({
+        ok: true,
+        online: checkOnline(),
+        ram,
+        memory,
+      });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err.message });
+    }
+  });
 
   // GET /api/mc/ram
   app.get('/api/mc/ram', async (_req, res) => {
@@ -124,4 +167,54 @@ function attachMcManagementRoutes(app, { serverDir, isOnline, sendStdin, fetchIm
   });
 }
 
-module.exports = { attachMcManagementRoutes };
+function startMetricsBroadcast({
+  broadcast,
+  serverDir,
+  isOnline,
+  getProcessPid,
+  getProcess,
+  intervalMs = 3000,
+}) {
+  if (typeof broadcast !== 'function') {
+    throw new Error('startMetricsBroadcast requires a broadcast(payload) function');
+  }
+
+  const runBatPath = serverDir ? path.join(serverDir, 'run.bat') : '';
+  const checkOnline = () => Boolean(typeof isOnline === 'function' ? isOnline() : false);
+  const resolvePid = () => {
+    if (typeof getProcessPid === 'function') return getProcessPid() || null;
+    if (typeof getProcess === 'function') return getProcess()?.pid || null;
+    return null;
+  };
+
+  const sampleMemory = createMemorySampler(
+    () => ({
+      pid: resolvePid(),
+      serverDir,
+      runBatPath,
+      online: checkOnline(),
+    }),
+    { cacheTtlMs: Math.max(500, Math.floor(intervalMs / 2)) }
+  );
+
+  let lastWasOnline = false;
+  const timer = setInterval(async () => {
+    const online = checkOnline();
+    if (!online && !lastWasOnline) return;
+    lastWasOnline = online;
+    try {
+      const memory = await sampleMemory({ force: true });
+      broadcast({ type: 'metrics', memory });
+    } catch (_err) {
+      // Ignore transient probe errors
+    }
+  }, intervalMs);
+
+  if (typeof timer.unref === 'function') {
+    timer.unref();
+  }
+
+  return () => clearInterval(timer);
+}
+
+module.exports = { attachMcManagementRoutes, startMetricsBroadcast };
