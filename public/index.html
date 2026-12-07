@@ -137,6 +137,47 @@
             <div class="mc-card__feedback" data-mc-feedback role="status" aria-live="polite"></div>
           </div>
 
+          <!-- Minecraft RAM Utilization Meter -->
+          <div class="mc-ram-meter" data-mc-ram-meter data-state="offline" aria-label="Minecraft RAM utilization">
+            <div class="mc-ram-meter__header">
+              <span class="mc-ram-meter__title">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="4" y="4" width="16" height="16" rx="2"></rect>
+                  <rect x="9" y="9" width="6" height="6"></rect>
+                  <line x1="9" y1="1" x2="9" y2="4"></line>
+                  <line x1="15" y1="1" x2="15" y2="4"></line>
+                  <line x1="9" y1="20" x2="9" y2="23"></line>
+                  <line x1="15" y1="20" x2="15" y2="23"></line>
+                  <line x1="20" y1="9" x2="23" y2="9"></line>
+                  <line x1="20" y1="14" x2="23" y2="14"></line>
+                  <line x1="1" y1="9" x2="4" y2="9"></line>
+                  <line x1="1" y1="14" x2="4" y2="14"></line>
+                </svg>
+                <span>RAM Utilization</span>
+                <span class="mc-ram-meter__source" data-mc-ram-source hidden></span>
+              </span>
+
+              <div class="mc-ram-meter__stats">
+                <span class="mc-ram-meter__values" data-mc-ram-values>0.00 GB / 6.00 GB</span>
+                <span class="mc-ram-meter__pct" data-mc-ram-pct>Offline</span>
+              </div>
+            </div>
+
+            <div
+              class="mc-ram-meter__track"
+              role="progressbar"
+              aria-label="Minecraft RAM pool utilization"
+              aria-valuemin="0"
+              aria-valuemax="100"
+              aria-valuenow="0"
+              aria-valuetext="Offline — 6.00 GB assigned"
+              data-mc-ram-track
+            >
+              <div class="mc-ram-meter__committed" data-mc-ram-committed style="width: 0%;"></div>
+              <div class="mc-ram-meter__fill" data-mc-ram-fill style="width: 0%;"></div>
+            </div>
+          </div>
+
           <!-- Live Streaming Console -->
           <div class="mc-terminal">
             <div class="mc-terminal__bar">
@@ -228,6 +269,14 @@
     </main>
   </div>
 
+  <script>
+    if (window.location.protocol !== 'file:' && !window.MC_BRIDGE_CONFIG) {
+      window.MC_BRIDGE_CONFIG = {
+        apiBase: window.location.origin,
+        wsUrl: (window.location.protocol === 'https:' ? 'wss:' : 'ws:') + '//' + window.location.host + '/ws/mc',
+      };
+    }
+  </script>
   <script src="/js/mc-card.js"></script>
 </body>
 </html>

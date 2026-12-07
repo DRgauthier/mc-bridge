@@ -12,6 +12,9 @@ Matches the RG Family Hub dark theme (`#12141a` background, `#1c202a` card surfa
 - **Dynamic RAM Allocation Selector**
   - Dropdown next to **Start Server**: `4 GB`, `6 GB (Default)`, `8 GB`, `10 GB`, `12 GB`.
   - Loads current allocation via `GET /api/mc/ram` from `run.bat` and updates `-Xms`/`-Xmx` via `POST /api/mc/ram` (disabled while server is `ONLINE`, and rejected with HTTP `400` server-side if online).
+- **Live Minecraft RAM Utilization Meter**
+  - Displays real-time RAM usage specifically out of the pool assigned to Minecraft (`-Xmx`), e.g. `2.45 GB / 6.00 GB (41%)`, with a color-coded progress bar (healthy, warning at 70%+, critical at 90%+) and a subtle committed-heap indicator.
+  - Inspects the Minecraft `java` process directly via `jcmd <pid> GC.heap_info` (with automatic OS process RSS fallback if `jcmd` is unavailable), works across Windows (`run.bat` -> `cmd.exe` -> `java.exe`) and Linux/macOS, and automatically falls back to local process inspection in `server.js` if `mc-bridge.js` does not yet expose `/api/mc/metrics`.
 - **Connection Info Bar with Hidden Eye Toggle**
   - Displays a masked **Server Address** (`••••••••••••••••`) by default with an **Eye** reveal/hide toggle and a one-click **Copy** button.
   - Configure via `data-server-address="..."` on `<section class="mc-card">` or `window.MC_BRIDGE_CONFIG.serverAddress` (defaults to `mc.rgfamily.app`).
@@ -72,7 +75,7 @@ npm test
    <script src="/js/mc-card.js"></script>
    ```
 5. **For remote access over `https://rgfamily.app`**: attach [`hub-integration/hub-proxy-snippet.js`](hub-integration/hub-proxy-snippet.js) to your hub's Express `server.js`.
-6. **To add `/api/mc/ram` and `/api/mc/whitelist` to your local `mc-bridge.js`**: attach [`hub-integration/mc-bridge-routes-snippet.js`](hub-integration/mc-bridge-routes-snippet.js) (alongside `lib/mc-server-files.js`).
+6. **To add `/api/mc/metrics`, `/api/mc/ram`, and `/api/mc/whitelist` to your local `mc-bridge.js`**: attach [`hub-integration/mc-bridge-routes-snippet.js`](hub-integration/mc-bridge-routes-snippet.js) (alongside `lib/mc-server-files.js` and `lib/mc-metrics.js`).
 
 ---
 
@@ -82,6 +85,8 @@ npm test
   - `POST /api/mc/start`
   - `POST /api/mc/stop`
   - `POST /api/mc/command` (`{ "command": "..." }`)
+- **Live RAM Utilization Metrics**:
+  - `GET /api/mc/metrics` -> `{ "ok": true, "online": true, "ram": "6G", "memory": { "available": true, "usedBytes": ..., "committedBytes": ..., "maxBytes": ..., "percent": 41.2, "source": "jvm-heap", "gcType": "G1GC" } }`
 - **Dynamic RAM (`run.bat`)**:
   - `GET /api/mc/ram` -> `{ "ok": true, "ram": "6G", "options": ["4G", "6G", "8G", "10G", "12G"] }`
   - `POST /api/mc/ram` (`{ "ram": "8G" }`) -> updates `-Xms` and `-Xmx` in `run.bat` (returns `400` if online)
@@ -91,5 +96,6 @@ npm test
   - `DELETE /api/mc/whitelist/:name` -> removes entry from `whitelist.json`, runs `whitelist reload` if online
 - **WebSocket Payloads**:
   - `{ "type": "status", "status": "online" | "offline" }`
+  - `{ "type": "metrics", "memory": { "usedBytes": ..., "committedBytes": ..., "maxBytes": ..., "percent": ... } }`
   - `{ "type": "history", "lines": ["..."] }`
   - `{ "type": "log", "line": "...", "stream": "stdout" | "stderr" }`

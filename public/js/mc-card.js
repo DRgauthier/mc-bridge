@@ -7,6 +7,10 @@
   const MASKED_ADDRESS_TEXT = '••••••••••••••••';
   const DEFAULT_SERVER_ADDRESS = 'mc.rgfamily.app';
   const DEFAULT_RAM = '6G';
+  const METRICS_POLL_INTERVAL_MS = 3000;
+  const WS_METRICS_FRESH_MS = 5000;
+  const BYTES_PER_MB = 1024 * 1024;
+  const BYTES_PER_GB = 1024 * 1024 * 1024;
   const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]', '']);
 
   function isLocalEnvironment() {
@@ -90,6 +94,39 @@
     return match ? `${match[1]}G` : null;
   }
 
+  function ramOptionToBytes(ramOption) {
+    const normalized = normalizeRamOption(ramOption);
+    if (!normalized) return null;
+    const gb = Number(normalized.slice(0, -1));
+    return Number.isFinite(gb) && gb > 0 ? gb * BYTES_PER_GB : null;
+  }
+
+  function formatMemoryBytes(bytes, { preferGb = false } = {}) {
+    if (!Number.isFinite(bytes) || bytes < 0) return '—';
+    if (bytes === 0) return '0.00 GB';
+    if (!preferGb && bytes < BYTES_PER_GB) {
+      return `${Math.max(1, Math.round(bytes / BYTES_PER_MB))} MB`;
+    }
+    return `${(bytes / BYTES_PER_GB).toFixed(2)} GB`;
+  }
+
+  function formatMemorySourceLabel(source, gcType) {
+    if (source === 'jvm-heap') {
+      return gcType ? `JVM Heap • ${gcType}` : 'JVM Heap';
+    }
+    if (source === 'process-rss') {
+      return 'Process RAM';
+    }
+    return '';
+  }
+
+  function getUtilizationTone(percent) {
+    if (!Number.isFinite(percent)) return '';
+    if (percent >= 90) return 'danger';
+    if (percent >= 70) return 'warn';
+    return 'normal';
+  }
+
   function normalizeLogItem(item, defaultStream = 'stdout') {
     if (item === null || item === undefined) return [];
     if (typeof item === 'string') {
@@ -158,6 +195,10 @@
       this.isUpdatingRam = false;
       this.isUpdatingWhitelist = false;
       this.currentRam = DEFAULT_RAM;
+      this.memoryMetrics = null;
+      this.lastWsMetricsAt = 0;
+      this.metricsFetching = false;
+      this.metricsUseSameOriginFallback = false;
       this.isAddressVisible = false;
       this.whitelist = [];
       this.wsConnected = false;
@@ -168,6 +209,7 @@
       this.ws = null;
       this.reconnectTimer = null;
       this.reconnectAttempt = 0;
+      this.metricsPollTimer = null;
       this.feedbackTimer = null;
       this.whitelistFeedbackTimer = null;
       this.copyResetTimer = null;
@@ -186,6 +228,15 @@
       this.elRamSelect = rootEl.querySelector('[data-mc-ram]');
       this.elClearBtn = rootEl.querySelector('[data-mc-clear]');
       this.elFeedback = rootEl.querySelector('[data-mc-feedback]');
+
+      // DOM elements — RAM utilization meter
+      this.elRamMeter = rootEl.querySelector('[data-mc-ram-meter]');
+      this.elRamSource = rootEl.querySelector('[data-mc-ram-source]');
+      this.elRamValues = rootEl.querySelector('[data-mc-ram-values]');
+      this.elRamPct = rootEl.querySelector('[data-mc-ram-pct]');
+      this.elRamTrack = rootEl.querySelector('[data-mc-ram-track]');
+      this.elRamCommitted = rootEl.querySelector('[data-mc-ram-committed]');
+      this.elRamFill = rootEl.querySelector('[data-mc-ram-fill]');
 
       // DOM elements — connection info bar
       this.elAddressValue = rootEl.querySelector('[data-mc-address-value]');
@@ -338,7 +389,20 @@
     }
 
     setOnline(online) {
-      this.isOnline = Boolean(online);
+      const nextOnline = Boolean(online);
+      const changed = this.isOnline !== nextOnline;
+      this.isOnline = nextOnline;
+
+      if (!nextOnline) {
+        this.stopMetricsPolling();
+        this.memoryMetrics = null;
+      } else {
+        this.startMetricsPolling();
+        if (changed && Date.now() - this.lastWsMetricsAt > WS_METRICS_FRESH_MS) {
+          this.loadMetrics();
+        }
+      }
+
       this.renderState();
     }
 
@@ -434,6 +498,189 @@
       if (this.elWhitelistAddBtn) {
         this.elWhitelistAddBtn.disabled = this.isUpdatingWhitelist;
       }
+
+      this.renderMemoryMetrics();
+    }
+
+    applyMemoryMetrics(memory) {
+      if (!memory || typeof memory !== 'object') return;
+      this.memoryMetrics = memory;
+      this.renderMemoryMetrics();
+    }
+
+    renderMemoryMetrics() {
+      if (!this.elRamMeter) return;
+
+      const metrics = this.memoryMetrics;
+      const configuredMaxBytes = ramOptionToBytes(this.currentRam) || 6 * BYTES_PER_GB;
+      const maxBytes =
+        this.isOnline && metrics && Number.isFinite(metrics.maxBytes) && metrics.maxBytes > 0
+          ? metrics.maxBytes
+          : configuredMaxBytes;
+      const maxLabel = formatMemoryBytes(maxBytes, { preferGb: true });
+
+      if (!this.isOnline) {
+        this.elRamMeter.dataset.state = 'offline';
+        delete this.elRamMeter.dataset.tone;
+        this.elRamMeter.title = `Server offline — ${maxLabel} pool assigned to Minecraft`;
+        if (this.elRamValues) this.elRamValues.textContent = `0.00 GB / ${maxLabel}`;
+        if (this.elRamPct) this.elRamPct.textContent = 'Offline';
+        if (this.elRamSource) {
+          this.elRamSource.textContent = '';
+          this.elRamSource.hidden = true;
+        }
+        if (this.elRamCommitted) this.elRamCommitted.style.width = '0%';
+        if (this.elRamFill) this.elRamFill.style.width = '0%';
+        if (this.elRamTrack) {
+          this.elRamTrack.setAttribute('aria-valuenow', '0');
+          this.elRamTrack.setAttribute('aria-valuetext', `Offline — ${maxLabel} assigned`);
+        }
+        return;
+      }
+
+      const hasLiveUsage =
+        metrics &&
+        metrics.available !== false &&
+        Number.isFinite(metrics.usedBytes) &&
+        metrics.usedBytes >= 0 &&
+        maxBytes > 0;
+
+      if (!hasLiveUsage) {
+        const isUnavailable = Boolean(metrics && metrics.available === false);
+        this.elRamMeter.dataset.state = isUnavailable ? 'unavailable' : 'pending';
+        delete this.elRamMeter.dataset.tone;
+        this.elRamMeter.title = isUnavailable
+          ? `Unable to inspect Minecraft Java process RAM (${maxLabel} pool)`
+          : `Sampling Minecraft RAM usage (${maxLabel} pool)...`;
+        if (this.elRamValues) this.elRamValues.textContent = `— / ${maxLabel}`;
+        if (this.elRamPct) this.elRamPct.textContent = isUnavailable ? 'N/A' : 'Sampling...';
+        if (this.elRamSource) {
+          this.elRamSource.textContent = '';
+          this.elRamSource.hidden = true;
+        }
+        if (this.elRamCommitted) this.elRamCommitted.style.width = '0%';
+        if (this.elRamFill) this.elRamFill.style.width = '0%';
+        if (this.elRamTrack) {
+          this.elRamTrack.setAttribute('aria-valuenow', '0');
+          this.elRamTrack.setAttribute(
+            'aria-valuetext',
+            isUnavailable ? `RAM telemetry unavailable (${maxLabel} pool)` : `Sampling RAM usage (${maxLabel} pool)`
+          );
+        }
+        return;
+      }
+
+      const usedBytes = Math.max(0, metrics.usedBytes);
+      const computedPct = Number.isFinite(metrics.percent)
+        ? metrics.percent
+        : (usedBytes / maxBytes) * 100;
+      const pct = Math.min(100, Math.max(0, computedPct));
+      const committedBytes =
+        Number.isFinite(metrics.committedBytes) && metrics.committedBytes > usedBytes
+          ? Math.min(maxBytes, metrics.committedBytes)
+          : 0;
+      const committedPct = committedBytes > 0 ? Math.min(100, (committedBytes / maxBytes) * 100) : 0;
+
+      const usedLabel = formatMemoryBytes(usedBytes);
+      const sourceLabel = formatMemorySourceLabel(metrics.source, metrics.gcType);
+      const tone = getUtilizationTone(pct);
+      const roundedPct = Math.round(pct);
+
+      this.elRamMeter.dataset.state = 'online';
+      this.elRamMeter.dataset.tone = tone;
+
+      const tooltipParts = [`Minecraft RAM: ${usedLabel} / ${maxLabel} (${pct.toFixed(1)}%)`];
+      if (committedBytes > 0) {
+        tooltipParts.push(`Committed: ${formatMemoryBytes(committedBytes)}`);
+      }
+      if (sourceLabel) {
+        tooltipParts.push(sourceLabel);
+      }
+      this.elRamMeter.title = tooltipParts.join(' • ');
+
+      if (this.elRamValues) this.elRamValues.textContent = `${usedLabel} / ${maxLabel}`;
+      if (this.elRamPct) this.elRamPct.textContent = `${roundedPct}%`;
+      if (this.elRamSource) {
+        this.elRamSource.textContent = sourceLabel;
+        this.elRamSource.hidden = !sourceLabel;
+      }
+      if (this.elRamCommitted) {
+        this.elRamCommitted.style.width = `${committedPct.toFixed(1)}%`;
+      }
+      if (this.elRamFill) {
+        this.elRamFill.style.width = `${pct.toFixed(1)}%`;
+      }
+      if (this.elRamTrack) {
+        this.elRamTrack.setAttribute('aria-valuenow', String(roundedPct));
+        this.elRamTrack.setAttribute(
+          'aria-valuetext',
+          `${usedLabel} used of ${maxLabel} assigned (${pct.toFixed(1)}%)`
+        );
+      }
+    }
+
+    startMetricsPolling() {
+      if (this.destroyed || !this.elRamMeter || this.metricsPollTimer) return;
+      this.metricsPollTimer = setInterval(() => {
+        if (this.destroyed || !this.isOnline) {
+          this.stopMetricsPolling();
+          return;
+        }
+        if (typeof document !== 'undefined' && document.hidden) return;
+        if (Date.now() - this.lastWsMetricsAt < WS_METRICS_FRESH_MS) return;
+        this.loadMetrics();
+      }, METRICS_POLL_INTERVAL_MS);
+    }
+
+    stopMetricsPolling() {
+      if (this.metricsPollTimer) {
+        clearInterval(this.metricsPollTimer);
+        this.metricsPollTimer = null;
+      }
+    }
+
+    async loadMetrics() {
+      if (!this.elRamMeter || this.destroyed || this.metricsFetching) return;
+      this.metricsFetching = true;
+
+      try {
+        const base = this.metricsUseSameOriginFallback ? '' : this.config.apiBase;
+        let res = await fetch(`${base}/api/mc/metrics`, { method: 'GET' });
+
+        if (
+          res.status === 404 &&
+          !this.metricsUseSameOriginFallback &&
+          this.config.apiBase &&
+          typeof window !== 'undefined' &&
+          window.location &&
+          window.location.origin !== this.config.apiBase
+        ) {
+          const fallbackRes = await fetch('/api/mc/metrics', { method: 'GET' });
+          if (fallbackRes.ok) {
+            this.metricsUseSameOriginFallback = true;
+            res = fallbackRes;
+          }
+        }
+
+        if (!res.ok) return;
+        const body = await this.parseResponseBody(res);
+        if (body && typeof body === 'object') {
+          if (body.ram) {
+            const normalized = normalizeRamOption(body.ram);
+            if (normalized && normalized !== this.currentRam) {
+              this.currentRam = normalized;
+            }
+          }
+          const mem = body.memory || (Number.isFinite(body.usedBytes) ? body : null);
+          if (mem) {
+            this.applyMemoryMetrics(mem);
+          }
+        }
+      } catch (_err) {
+        // Ignore transient network errors; next poll or WS frame will retry
+      } finally {
+        this.metricsFetching = false;
+      }
     }
 
     connectWebSocket() {
@@ -464,6 +711,9 @@
         this.setWsStatus('connected', `Live stream • ${targetLabel}`);
         this.loadRam();
         this.loadWhitelist();
+        if (this.isOnline) {
+          this.loadMetrics();
+        }
       });
 
       socket.addEventListener('message', (event) => {
@@ -510,10 +760,21 @@
 
       const type = typeof payload.type === 'string' ? payload.type.toLowerCase() : '';
 
+      if (type === 'metrics' || type === 'ram_usage') {
+        this.lastWsMetricsAt = Date.now();
+        const mem = payload.memory || payload;
+        this.applyMemoryMetrics(mem);
+        return;
+      }
+
       if (type === 'status' || type === 'init' || type === 'state') {
         const parsedStatus = extractStatusFromPayload(payload);
         if (parsedStatus !== null) {
           this.setOnline(parsedStatus);
+        }
+        if (payload.memory && typeof payload.memory === 'object') {
+          this.lastWsMetricsAt = Date.now();
+          this.applyMemoryMetrics(payload.memory);
         }
       }
 
@@ -935,6 +1196,7 @@
 
     destroy() {
       this.destroyed = true;
+      this.stopMetricsPolling();
       if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
       if (this.feedbackTimer) clearTimeout(this.feedbackTimer);
       if (this.whitelistFeedbackTimer) clearTimeout(this.whitelistFeedbackTimer);
@@ -976,6 +1238,7 @@
   global.McServerCard = McServerCard;
   global.initMcServerCards = initMcServerCards;
   global.resolveMcBridgeConfig = resolveBridgeConfig;
+  global.formatMcMemoryBytes = formatMemoryBytes;
 
   if (typeof document !== 'undefined') {
     if (document.readyState === 'loading') {

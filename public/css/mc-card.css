@@ -503,6 +503,159 @@
   color: var(--mc-accent);
 }
 
+/* Minecraft RAM Utilization Meter */
+.mc-ram-meter {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 14px;
+  background-color: var(--mc-terminal-header);
+  border: 1px solid var(--mc-border-subtle);
+  border-radius: var(--mc-radius-md);
+  transition: border-color var(--mc-transition), opacity var(--mc-transition);
+}
+
+.mc-ram-meter[data-state='offline'] {
+  opacity: 0.78;
+}
+
+.mc-ram-meter[data-tone='warn'] {
+  border-color: rgba(245, 158, 11, 0.38);
+}
+
+.mc-ram-meter[data-tone='danger'] {
+  border-color: rgba(248, 113, 113, 0.42);
+}
+
+.mc-ram-meter__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.mc-ram-meter__title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--mc-text-secondary);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.mc-ram-meter__title svg {
+  color: var(--mc-accent);
+  flex-shrink: 0;
+}
+
+.mc-ram-meter[data-state='offline'] .mc-ram-meter__title svg {
+  color: var(--mc-text-muted);
+}
+
+.mc-ram-meter__source {
+  font-size: 10.5px;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  text-transform: none;
+  color: var(--mc-text-muted);
+  background-color: var(--mc-surface-elevated);
+  border: 1px solid var(--mc-border-subtle);
+  padding: 1px 7px;
+  border-radius: var(--mc-radius-full);
+}
+
+.mc-ram-meter__stats {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--mc-font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.mc-ram-meter__values {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--mc-text);
+}
+
+.mc-ram-meter[data-state='offline'] .mc-ram-meter__values {
+  color: var(--mc-text-secondary);
+}
+
+.mc-ram-meter__pct {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 48px;
+  padding: 2px 8px;
+  border-radius: var(--mc-radius-full);
+  background-color: var(--mc-surface-elevated);
+  border: 1px solid var(--mc-border);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--mc-text-secondary);
+}
+
+.mc-ram-meter[data-tone='normal'] .mc-ram-meter__pct {
+  background-color: var(--mc-success-soft);
+  border-color: var(--mc-success-border);
+  color: var(--mc-success);
+}
+
+.mc-ram-meter[data-tone='warn'] .mc-ram-meter__pct {
+  background-color: var(--mc-warn-soft);
+  border-color: rgba(245, 158, 11, 0.42);
+  color: var(--mc-warn);
+}
+
+.mc-ram-meter[data-tone='danger'] .mc-ram-meter__pct {
+  background-color: var(--mc-danger-soft);
+  border-color: var(--mc-danger-border);
+  color: var(--mc-danger);
+}
+
+.mc-ram-meter__track {
+  position: relative;
+  height: 8px;
+  width: 100%;
+  border-radius: var(--mc-radius-full);
+  background-color: var(--mc-terminal-bg);
+  border: 1px solid var(--mc-border-subtle);
+  overflow: hidden;
+}
+
+.mc-ram-meter__committed,
+.mc-ram-meter__fill {
+  position: absolute;
+  top: 0;
+  left: 0;
+  bottom: 0;
+  border-radius: var(--mc-radius-full);
+  transition: width 400ms cubic-bezier(0.2, 0.8, 0.2, 1), background-color 240ms ease;
+}
+
+.mc-ram-meter__committed {
+  background-color: rgba(56, 189, 248, 0.16);
+}
+
+.mc-ram-meter__fill {
+  background: linear-gradient(90deg, var(--mc-success-strong) 0%, var(--mc-accent) 100%);
+  box-shadow: 0 0 10px rgba(56, 189, 248, 0.25);
+}
+
+.mc-ram-meter[data-tone='warn'] .mc-ram-meter__fill {
+  background: linear-gradient(90deg, #d97706 0%, var(--mc-warn) 100%);
+  box-shadow: 0 0 10px rgba(245, 158, 11, 0.25);
+}
+
+.mc-ram-meter[data-tone='danger'] .mc-ram-meter__fill {
+  background: linear-gradient(90deg, var(--mc-danger-strong) 0%, var(--mc-danger) 100%);
+  box-shadow: 0 0 10px rgba(248, 113, 113, 0.3);
+}
+
 /* Terminal Container */
 .mc-terminal {
   border: 1px solid var(--mc-border);

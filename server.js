@@ -17,12 +17,14 @@ const {
   addWhitelistPlayer,
   removeWhitelistPlayer,
 } = require('./lib/mc-server-files');
+const { createMemorySampler } = require('./lib/mc-metrics');
 
 const PORT = Number(process.env.PORT) || 3006;
 const BRIDGE_URL = (process.env.BRIDGE_URL || 'http://localhost:3005').replace(/\/+$/, '');
 const MC_SERVER_DIR = process.env.MC_SERVER_DIR ? path.resolve(process.env.MC_SERVER_DIR) : '';
 const parsedBridge = new URL(BRIDGE_URL);
 const BRIDGE_WS_URL = `${parsedBridge.protocol === 'https:' ? 'wss:' : 'ws:'}//${parsedBridge.host}`;
+const BRIDGE_IS_LOCAL = ['localhost', '127.0.0.1', '::1', '[::1]'].includes(parsedBridge.hostname);
 
 const app = express();
 app.set('trust proxy', true);
@@ -48,6 +50,8 @@ app.get('/api/health', (_req, res) => {
 // ---------------------------------------------------------------------------
 
 let trackedBridgeOnline = false;
+let trackedBridgeOnlineKnown = false;
+let trackedBridgeRam = DEFAULT_RAM;
 
 function trackBridgeStatusFromMessage(raw) {
   try {
@@ -55,12 +59,23 @@ function trackBridgeStatusFromMessage(raw) {
     if (!payload || typeof payload !== 'object') return;
     if (typeof payload.online === 'boolean') {
       trackedBridgeOnline = payload.online;
+      trackedBridgeOnlineKnown = true;
     } else if (typeof payload.running === 'boolean') {
       trackedBridgeOnline = payload.running;
+      trackedBridgeOnlineKnown = true;
     } else if (typeof payload.status === 'string') {
       const s = payload.status.toLowerCase();
-      if (s === 'online' || s === 'running') trackedBridgeOnline = true;
-      if (s === 'offline' || s === 'stopped') trackedBridgeOnline = false;
+      if (s === 'online' || s === 'running') {
+        trackedBridgeOnline = true;
+        trackedBridgeOnlineKnown = true;
+      }
+      if (s === 'offline' || s === 'stopped') {
+        trackedBridgeOnline = false;
+        trackedBridgeOnlineKnown = true;
+      }
+    }
+    if (typeof payload.ram === 'string' && payload.ram.trim()) {
+      trackedBridgeRam = payload.ram.trim().toUpperCase();
     }
   } catch (_err) {
     // Ignore non-JSON frames
@@ -81,6 +96,86 @@ async function tryReloadWhitelistOnBridge() {
   }
 }
 
+const localMemorySampler = createMemorySampler(() => ({
+  serverDir: MC_SERVER_DIR,
+  runBatPath: MC_SERVER_DIR ? path.join(MC_SERVER_DIR, 'run.bat') : '',
+  fallbackMaxRam: trackedBridgeRam,
+  online: trackedBridgeOnlineKnown ? trackedBridgeOnline : null,
+}));
+
+// ---------------------------------------------------------------------------
+// Minecraft RAM Utilization Metrics (/api/mc/metrics)
+// Proxies to BRIDGE_URL/api/mc/metrics first; falls back to probing the local
+// Minecraft Java process if BRIDGE_URL is local and does not yet implement it.
+// ---------------------------------------------------------------------------
+
+app.get('/api/mc/metrics', async (_req, res) => {
+  try {
+    const upstreamRes = await fetch(`${BRIDGE_URL}/api/mc/metrics`, {
+      method: 'GET',
+      signal: AbortSignal.timeout(4000),
+    });
+
+    if (upstreamRes.ok) {
+      const data = await upstreamRes.json();
+      if (data && typeof data === 'object' && data.memory) {
+        if (typeof data.ram === 'string' && data.ram.trim()) {
+          trackedBridgeRam = data.ram.trim().toUpperCase();
+        }
+        return res.json(data);
+      }
+    }
+
+    if (upstreamRes.status !== 404 && upstreamRes.status !== 501 && !BRIDGE_IS_LOCAL && !MC_SERVER_DIR) {
+      return res.status(upstreamRes.status).json({
+        ok: false,
+        error: `Bridge metrics endpoint returned HTTP ${upstreamRes.status}`,
+      });
+    }
+  } catch (_err) {
+    if (!BRIDGE_IS_LOCAL && !MC_SERVER_DIR) {
+      return res.status(502).json({
+        ok: false,
+        error: `Unable to reach Minecraft Server Bridge at ${BRIDGE_URL}`,
+      });
+    }
+  }
+
+  if (BRIDGE_IS_LOCAL || MC_SERVER_DIR) {
+    try {
+      // Refresh configured RAM from bridge if MC_SERVER_DIR is not set
+      if (!MC_SERVER_DIR) {
+        try {
+          const ramRes = await fetch(`${BRIDGE_URL}/api/mc/ram`, {
+            method: 'GET',
+            signal: AbortSignal.timeout(2000),
+          });
+          if (ramRes.ok) {
+            const ramData = await ramRes.json();
+            if (typeof ramData?.ram === 'string' && ramData.ram.trim()) {
+              trackedBridgeRam = ramData.ram.trim().toUpperCase();
+            }
+          }
+        } catch (_ramErr) {
+          // Use last known trackedBridgeRam
+        }
+      }
+
+      const memory = await localMemorySampler();
+      return res.json({
+        ok: true,
+        online: Boolean(memory.online),
+        ram: trackedBridgeRam,
+        memory,
+      });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err.message });
+    }
+  }
+
+  return res.status(404).json({ ok: false, error: 'Metrics endpoint not available on bridge.' });
+});
+
 if (MC_SERVER_DIR) {
   const runBatPath = path.join(MC_SERVER_DIR, 'run.bat');
   const whitelistPath = path.join(MC_SERVER_DIR, 'whitelist.json');
@@ -89,6 +184,7 @@ if (MC_SERVER_DIR) {
   app.get('/api/mc/ram', async (_req, res) => {
     try {
       const ram = await readRamFromRunBat(runBatPath, DEFAULT_RAM);
+      trackedBridgeRam = ram;
       res.json({ ok: true, ram, options: ALLOWED_RAM_OPTIONS });
     } catch (err) {
       res.status(500).json({ ok: false, error: err.message });
@@ -104,6 +200,7 @@ if (MC_SERVER_DIR) {
     }
     try {
       const ram = await updateRamInRunBat(runBatPath, req.body?.ram);
+      trackedBridgeRam = ram;
       res.json({ ok: true, ram, message: `RAM updated to ${ram}` });
     } catch (err) {
       res.status(err.statusCode || 500).json({ ok: false, error: err.message });

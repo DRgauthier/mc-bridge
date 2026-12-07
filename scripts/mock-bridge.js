@@ -31,6 +31,7 @@ const {
   addWhitelistPlayer,
   removeWhitelistPlayer,
 } = require('../lib/mc-server-files');
+const { parseSizeToBytes, computeUtilizationPercent } = require('../lib/mc-metrics');
 
 const PORT = Number(process.env.MOCK_BRIDGE_PORT) || 3005;
 
@@ -62,6 +63,10 @@ function createMockBridge(port = PORT, options = {}) {
   app.use(express.json());
 
   let online = false;
+  let activeRam = DEFAULT_RAM;
+  let mockHeapRatio = 0.34;
+  let mockTick = 0;
+
   const history = [
     '[08:00:01] [MC-Bridge/INFO]: Minecraft Server Bridge initialized on port ' + port,
     '[08:00:01] [MC-Bridge/INFO]: Vanilla Minecraft Server • Java 26.2 ready.',
@@ -69,6 +74,44 @@ function createMockBridge(port = PORT, options = {}) {
 
   const server = http.createServer(app);
   const wss = new WebSocketServer({ server });
+
+  function buildMockMemory(ramStr) {
+    const maxBytes = parseSizeToBytes(ramStr) || parseSizeToBytes(DEFAULT_RAM);
+    if (!online) {
+      return {
+        available: true,
+        online: false,
+        pid: null,
+        usedBytes: 0,
+        committedBytes: 0,
+        maxBytes,
+        percent: 0,
+        source: 'offline',
+        gcType: null,
+        timestamp: Date.now(),
+      };
+    }
+
+    // Gentle JVM sawtooth pattern (allocations climbing then GC sweep)
+    mockTick += 1;
+    const wave = ((mockTick % 12) / 12) * 0.14;
+    const ratio = Math.min(0.88, Math.max(0.22, mockHeapRatio + wave));
+    const usedBytes = Math.round(maxBytes * ratio);
+    const committedBytes = Math.min(maxBytes, Math.round(maxBytes * Math.min(0.95, ratio + 0.16)));
+
+    return {
+      available: true,
+      online: true,
+      pid: process.pid,
+      usedBytes,
+      committedBytes,
+      maxBytes,
+      percent: computeUtilizationPercent(usedBytes, maxBytes),
+      source: 'jvm-heap',
+      gcType: 'G1GC',
+      timestamp: Date.now(),
+    };
+  }
 
   function broadcast(payload) {
     const serialized = JSON.stringify(payload);
@@ -78,6 +121,17 @@ function createMockBridge(port = PORT, options = {}) {
       }
     }
   }
+
+  const metricsInterval = setInterval(async () => {
+    if (!online) return;
+    const ram = await readRamFromRunBat(runBatPath, activeRam);
+    activeRam = ram;
+    broadcast({ type: 'metrics', memory: buildMockMemory(ram) });
+  }, options.metricsIntervalMs || 2000);
+  if (typeof metricsInterval.unref === 'function') {
+    metricsInterval.unref();
+  }
+  server.on('close', () => clearInterval(metricsInterval));
 
   function pushLog(line, stream = 'stdout') {
     history.push(line);
@@ -109,8 +163,11 @@ function createMockBridge(port = PORT, options = {}) {
     return true;
   }
 
-  wss.on('connection', (ws) => {
+  wss.on('connection', async (ws) => {
+    const ram = await readRamFromRunBat(runBatPath, DEFAULT_RAM);
+    activeRam = ram;
     ws.send(JSON.stringify({ type: 'status', status: online ? 'online' : 'offline', online }));
+    ws.send(JSON.stringify({ type: 'metrics', memory: buildMockMemory(ram) }));
     ws.send(JSON.stringify({ type: 'history', lines: history }));
   });
 
@@ -119,8 +176,12 @@ function createMockBridge(port = PORT, options = {}) {
       return res.status(409).json({ ok: false, error: 'Server is already online.' });
     }
     const ram = await readRamFromRunBat(runBatPath, DEFAULT_RAM);
+    activeRam = ram;
     online = true;
+    mockHeapRatio = 0.34;
+    mockTick = 0;
     broadcast({ type: 'status', status: 'online', online: true });
+    broadcast({ type: 'metrics', memory: buildMockMemory(ram) });
     pushLog(`[${timestamp()}] [MC-Bridge/INFO]: Launching run.bat with -Xms${ram} -Xmx${ram}`);
     pushLog(`[${timestamp()}] [Server thread/INFO]: Starting Vanilla Minecraft Server (Java 26.2)`);
     pushLog(`[${timestamp()}] [Server thread/INFO]: Loading properties and preparing level "world"`);
@@ -128,14 +189,16 @@ function createMockBridge(port = PORT, options = {}) {
     return res.json({ ok: true, status: 'online', ram, message: 'Minecraft server started.' });
   });
 
-  app.post('/api/mc/stop', (_req, res) => {
+  app.post('/api/mc/stop', async (_req, res) => {
     if (!online) {
       return res.status(409).json({ ok: false, error: 'Server is already offline.' });
     }
+    const ram = await readRamFromRunBat(runBatPath, activeRam);
     pushLog(`[${timestamp()}] [Server thread/INFO]: Stopping the server`);
     pushLog(`[${timestamp()}] [Server thread/INFO]: Saving worlds and chunks for level 'world'`);
     online = false;
     broadcast({ type: 'status', status: 'offline', online: false });
+    broadcast({ type: 'metrics', memory: buildMockMemory(ram) });
     pushLog(`[${timestamp()}] [MC-Bridge/INFO]: Minecraft process exited cleanly (code 0).`);
     return res.json({ ok: true, status: 'offline', message: 'Minecraft server stopped gracefully.' });
   });
@@ -152,10 +215,27 @@ function createMockBridge(port = PORT, options = {}) {
     return res.json({ ok: true, command });
   });
 
+  // Live Minecraft RAM utilization metrics
+  app.get('/api/mc/metrics', async (_req, res) => {
+    try {
+      const ram = await readRamFromRunBat(runBatPath, DEFAULT_RAM);
+      activeRam = ram;
+      return res.json({
+        ok: true,
+        online,
+        ram,
+        memory: buildMockMemory(ram),
+      });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
   // Dynamic RAM Allocation endpoints
   app.get('/api/mc/ram', async (_req, res) => {
     try {
       const ram = await readRamFromRunBat(runBatPath, DEFAULT_RAM);
+      activeRam = ram;
       return res.json({ ok: true, ram, options: ALLOWED_RAM_OPTIONS });
     } catch (err) {
       return res.status(500).json({ ok: false, error: err.message });
@@ -171,6 +251,9 @@ function createMockBridge(port = PORT, options = {}) {
     }
     try {
       const updatedRam = await updateRamInRunBat(runBatPath, req.body?.ram);
+      activeRam = updatedRam;
+      broadcast({ type: 'ram', ram: updatedRam });
+      broadcast({ type: 'metrics', memory: buildMockMemory(updatedRam) });
       pushLog(`[${timestamp()}] [MC-Bridge/INFO]: Updated run.bat memory flags to -Xms${updatedRam} -Xmx${updatedRam}`);
       return res.json({ ok: true, ram: updatedRam, message: `RAM updated to ${updatedRam}` });
     } catch (err) {
