@@ -3,6 +3,7 @@
 const assert = require('assert');
 const fs = require('fs');
 const http = require('http');
+const net = require('net');
 const os = require('os');
 const path = require('path');
 const express = require('express');
@@ -17,6 +18,16 @@ const {
   parseJcmdHeapInfo,
   sampleMinecraftMemory,
 } = require('../lib/mc-metrics');
+const {
+  encodeVarInt,
+  parsePlayerLogLine,
+  createPlayerTracker,
+  queryMinecraftServerStatus,
+} = require('../lib/mc-players');
+const {
+  detectLanIpv4,
+  resolveServerAddressInfo,
+} = require('../lib/mc-network');
 
 async function waitForMessage(ws, predicate, timeoutMs = 4000) {
   return new Promise((resolve, reject) => {
@@ -97,6 +108,11 @@ async function run() {
 
     for (const [label, doc] of [['public/index.html', html], ['mc-card-snippet.html', snippetHtml]]) {
       assert.ok(doc.includes('Vanilla Minecraft Server &bull; Java 26.2'), `${label}: missing version label`);
+      assert.ok(!doc.includes('mc.rgfamily.app'), `${label}: should not broadcast mc.rgfamily.app`);
+      assert.ok(
+        !/<section[^>]*data-server-address=/.test(doc),
+        `${label}: should not hardcode a personal IP on <section class="mc-card">`
+      );
       assert.ok(doc.includes('Start Server'), `${label}: missing Start Server button`);
       assert.ok(doc.includes('Graceful Stop'), `${label}: missing Graceful Stop button`);
       assert.ok(doc.includes('Clear Console'), `${label}: missing Clear Console button`);
@@ -106,6 +122,11 @@ async function run() {
       assert.ok(doc.includes('data-mc-ram-meter'), `${label}: missing data-mc-ram-meter`);
       assert.ok(doc.includes('data-mc-ram-values'), `${label}: missing data-mc-ram-values`);
       assert.ok(doc.includes('data-mc-ram-fill'), `${label}: missing data-mc-ram-fill`);
+      assert.ok(doc.includes('Active Players'), `${label}: missing Active Players section`);
+      assert.ok(doc.includes('data-mc-players'), `${label}: missing data-mc-players`);
+      assert.ok(doc.includes('data-mc-players-count'), `${label}: missing data-mc-players-count`);
+      assert.ok(doc.includes('data-mc-players-list'), `${label}: missing data-mc-players-list`);
+      assert.ok(doc.includes('data-mc-players-refresh'), `${label}: missing data-mc-players-refresh`);
       assert.ok(doc.includes('Server Address'), `${label}: missing Server Address bar`);
       assert.ok(doc.includes('data-mc-address-toggle'), `${label}: missing Eye toggle`);
       assert.ok(doc.includes('data-mc-address-copy'), `${label}: missing Copy button`);
@@ -234,7 +255,119 @@ async function run() {
       // Skip live JDK test if javac/jcmd is not installed
     }
 
-    // 5. Verify WebSocket proxy receives initial status + metrics + history payloads
+    // 4d. Verify active player console parser, tracker, and Server List Ping (SLP) TCP client
+    assert.deepStrictEqual(
+      parsePlayerLogLine('[14:23:10] [Server thread/INFO]: Steve joined the game'),
+      { event: 'join', name: 'Steve' }
+    );
+    assert.deepStrictEqual(
+      parsePlayerLogLine('[14:25:00] [Server thread/INFO]: Steve left the game'),
+      { event: 'leave', name: 'Steve' }
+    );
+    assert.strictEqual(
+      parsePlayerLogLine('[14:25:01] [Server thread/INFO]: <Troll> Steve joined the game'),
+      null,
+      'Chat messages must not spoof player joins'
+    );
+    assert.deepStrictEqual(
+      parsePlayerLogLine(
+        '[14:26:00] [Server thread/INFO]: There are 2 of a max of 20 players online: Steve, Alex'
+      ),
+      {
+        event: 'list',
+        onlineCount: 2,
+        maxPlayers: 20,
+        players: [
+          { name: 'Steve', uuid: null },
+          { name: 'Alex', uuid: null },
+        ],
+      }
+    );
+
+    const tracker = createPlayerTracker();
+    tracker.processLine('[14:23:10] [Server thread/INFO]: Steve joined the game');
+    tracker.processLine('[14:23:15] [Server thread/INFO]: Alex joined the game');
+    assert.deepStrictEqual(
+      tracker.getSnapshot({ online: true }).players.map((p) => p.name),
+      ['Alex', 'Steve']
+    );
+    tracker.processLine('[14:24:00] [Server thread/INFO]: Steve left the game');
+    assert.deepStrictEqual(
+      tracker.getSnapshot({ online: true }).players.map((p) => p.name),
+      ['Alex']
+    );
+
+    // Mock TCP Minecraft Server List Ping (SLP) server round-trip
+    const slpPayload = JSON.stringify({
+      version: { name: '26.2', protocol: 769 },
+      players: {
+        max: 20,
+        online: 2,
+        sample: [
+          { name: 'Steve', id: '8667ba71-b85a-4004-af54-457a9734eed7' },
+          { name: 'Anonymous Player', id: '00000000-0000-0000-0000-000000000000' },
+        ],
+      },
+    });
+    const slpServer = net.createServer((socket) => {
+      socket.once('data', () => {
+        const jsonBuf = Buffer.from(slpPayload, 'utf8');
+        const body = Buffer.concat([encodeVarInt(0x00), encodeVarInt(jsonBuf.length), jsonBuf]);
+        const packet = Buffer.concat([encodeVarInt(body.length), body]);
+        socket.end(packet);
+      });
+    });
+    await new Promise((resolve) => slpServer.listen(0, '127.0.0.1', resolve));
+    try {
+      const { port: slpPort } = slpServer.address();
+      const ping = await queryMinecraftServerStatus({ host: '127.0.0.1', port: slpPort, timeoutMs: 2000 });
+      assert.strictEqual(ping.online, true);
+      assert.strictEqual(ping.onlineCount, 2);
+      assert.strictEqual(ping.maxPlayers, 20);
+      assert.deepStrictEqual(ping.sample, [
+        { name: 'Steve', uuid: '8667ba71-b85a-4004-af54-457a9734eed7' },
+      ]);
+    } finally {
+      await new Promise((resolve) => slpServer.close(resolve));
+    }
+
+    // 4e. Verify server computer LAN IP auto-detection and GET /api/mc/info endpoint
+    const mockInterfaces = {
+      Loopback: [{ address: '127.0.0.1', family: 'IPv4', internal: true }],
+      'vEthernet (WSL)': [{ address: '172.24.16.1', family: 'IPv4', internal: false }],
+      docker0: [{ address: '172.17.0.1', family: 'IPv4', internal: false }],
+      Tailscale: [{ address: '100.88.12.34', family: 'IPv4', internal: false }],
+      'Wi-Fi': [
+        { address: 'fe80::1', family: 'IPv6', internal: false },
+        { address: '192.168.1.50', family: 'IPv4', internal: false },
+      ],
+    };
+    assert.strictEqual(detectLanIpv4(mockInterfaces), '192.168.1.50');
+
+    const autoInfo = await resolveServerAddressInfo({ networkInterfaces: mockInterfaces });
+    assert.strictEqual(autoInfo.serverAddress, '192.168.1.50:25565');
+    assert.strictEqual(autoInfo.port, 25565);
+    assert.strictEqual(autoInfo.source, 'auto-lan');
+
+    const envOverrideInfo = await resolveServerAddressInfo({
+      envAddress: '10.0.0.25:25566',
+      networkInterfaces: mockInterfaces,
+    });
+    assert.strictEqual(envOverrideInfo.serverAddress, '10.0.0.25:25566');
+    assert.strictEqual(envOverrideInfo.port, 25566);
+    assert.strictEqual(envOverrideInfo.source, 'env');
+
+    const uiInfoRes = await fetch(`http://localhost:${UI_PORT}/api/mc/info`);
+    assert.strictEqual(uiInfoRes.status, 200);
+    const uiInfo = await uiInfoRes.json();
+    assert.strictEqual(uiInfo.ok, true);
+    assert.strictEqual(uiInfo.port, 25565);
+    assert.ok(
+      uiInfo.serverAddress === null || typeof uiInfo.serverAddress === 'string',
+      'GET /api/mc/info should return serverAddress string or null'
+    );
+
+    // 5. Verify WebSocket proxy receives initial status + metrics + players + history payloads
     const ws = new WebSocket(`ws://localhost:${UI_PORT}/ws/mc`);
     const received = [];
     ws.on('message', (data) => received.push(JSON.parse(data.toString())));
@@ -247,12 +380,16 @@ async function run() {
     await new Promise((resolve) => setTimeout(resolve, 150));
     const initialStatus = received.find((m) => m.type === 'status');
     const initialMetrics = received.find((m) => m.type === 'metrics');
+    const initialPlayers = received.find((m) => m.type === 'players');
     const initialHistory = received.find((m) => m.type === 'history');
     assert.ok(initialStatus, 'Expected initial status message over WS proxy');
     assert.strictEqual(initialStatus.online, false);
     assert.ok(initialMetrics && initialMetrics.memory, 'Expected initial metrics message over WS proxy');
     assert.strictEqual(initialMetrics.memory.usedBytes, 0);
     assert.strictEqual(initialMetrics.memory.maxBytes, 6 * 1024 ** 3);
+    assert.ok(initialPlayers && Array.isArray(initialPlayers.players), 'Expected initial players message over WS proxy');
+    assert.strictEqual(initialPlayers.online, false);
+    assert.strictEqual(initialPlayers.players.length, 0);
     assert.ok(initialHistory && Array.isArray(initialHistory.lines) && initialHistory.lines.length >= 1);
 
     // 6. Verify Dynamic RAM GET + POST while OFFLINE updates run.bat (-Xmx and -Xms) and /api/mc/metrics pool
@@ -375,7 +512,19 @@ async function run() {
     assert.strictEqual(delBody.reloaded, true);
     await reloadAfterDelete;
 
-    // 9. Verify POST /api/mc/command and POST /api/mc/stop
+    // 9. Verify GET /api/mc/players, live join/leave, POST /api/mc/command, and POST /api/mc/stop
+    const onlinePlayersRes = await fetch(`http://localhost:${UI_PORT}/api/mc/players`);
+    assert.strictEqual(onlinePlayersRes.status, 200);
+    const onlinePlayers = await onlinePlayersRes.json();
+    assert.strictEqual(onlinePlayers.ok, true);
+    assert.strictEqual(onlinePlayers.online, true);
+    assert.strictEqual(onlinePlayers.onlineCount, 2);
+    assert.strictEqual(onlinePlayers.maxPlayers, 20);
+    assert.deepStrictEqual(
+      onlinePlayers.players.map((p) => p.name),
+      ['Alex', 'Steve']
+    );
+
     const cmdLogPromise = waitForMessage(ws, (m) => m.type === 'log' && m.line.includes('Steve, Alex'));
     const cmdRes = await fetch(`http://localhost:${UI_PORT}/api/mc/command`, {
       method: 'POST',
@@ -385,14 +534,43 @@ async function run() {
     assert.strictEqual(cmdRes.status, 200);
     await cmdLogPromise;
 
+    const joinPlayersPromise = waitForMessage(
+      ws,
+      (m) => m.type === 'players' && m.onlineCount === 3 && m.players.some((p) => p.name === 'Notch')
+    );
+    const joinCmdRes = await fetch(`http://localhost:${UI_PORT}/api/mc/command`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ command: 'mock-join Notch' }),
+    });
+    assert.strictEqual(joinCmdRes.status, 200);
+    await joinPlayersPromise;
+
+    const leavePlayersPromise = waitForMessage(
+      ws,
+      (m) => m.type === 'players' && m.onlineCount === 2 && !m.players.some((p) => p.name === 'Steve')
+    );
+    const leaveCmdRes = await fetch(`http://localhost:${UI_PORT}/api/mc/command`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ command: 'mock-leave Steve' }),
+    });
+    assert.strictEqual(leaveCmdRes.status, 200);
+    await leavePlayersPromise;
+
     const offlinePromise = waitForMessage(ws, (m) => m.type === 'status' && m.online === false);
+    const offlinePlayersPromise = waitForMessage(
+      ws,
+      (m) => m.type === 'players' && m.online === false && m.players.length === 0
+    );
     const stopRes = await fetch(`http://localhost:${UI_PORT}/api/mc/stop`, { method: 'POST' });
     assert.strictEqual(stopRes.status, 200);
     await offlinePromise;
+    await offlinePlayersPromise;
 
     ws.close();
 
-    // 10. Verify hub-proxy-snippet works with express.json() mounted beforehand (GET/POST/DELETE + WS + metrics)
+    // 10. Verify hub-proxy-snippet works with express.json() mounted beforehand (GET/POST/DELETE + WS + metrics + players)
     const hubApp = express();
     hubApp.use(express.json());
     const hubServer = http.createServer(hubApp);
@@ -435,6 +613,19 @@ async function run() {
       assert.strictEqual(hubStartRes.status, 200);
       await hubOnline;
 
+      const hubPlayersRes = await fetch(`http://localhost:${HUB_PORT}/api/mc/players`);
+      assert.strictEqual(hubPlayersRes.status, 200);
+      const hubPlayers = await hubPlayersRes.json();
+      assert.strictEqual(hubPlayers.ok, true);
+      assert.strictEqual(hubPlayers.online, true);
+      assert.strictEqual(hubPlayers.onlineCount, 2);
+
+      const hubInfoRes = await fetch(`http://localhost:${HUB_PORT}/api/mc/info`);
+      assert.strictEqual(hubInfoRes.status, 200);
+      const hubInfo = await hubInfoRes.json();
+      assert.strictEqual(hubInfo.ok, true);
+      assert.strictEqual(hubInfo.port, 25565);
+
       const hubOffline = waitForMessage(hubWs, (m) => m.type === 'status' && m.online === false);
       const hubStopRes = await fetch(`http://localhost:${HUB_PORT}/api/mc/stop`, { method: 'POST' });
       assert.strictEqual(hubStopRes.status, 200);
@@ -446,13 +637,18 @@ async function run() {
       await new Promise((resolve) => hubServer.close(resolve));
     }
 
-    // 11. Verify endpoint, serverAddress auto-detection, and RAM formatter in mc-card.js
+    // 11. Verify endpoint, dynamic serverAddress config, RAM formatter, and player log parser in mc-card.js
     global.window = { location: { protocol: 'http:', hostname: 'localhost', host: 'localhost:3000' } };
     require('../public/js/mc-card.js');
-    const localCfg = global.window.resolveMcBridgeConfig({ dataset: { serverAddress: 'play.rgfamily.app' } });
+    const defaultCfg = global.window.resolveMcBridgeConfig(null);
+    assert.strictEqual(defaultCfg.serverAddress, '');
+    assert.strictEqual(defaultCfg.hasExplicitServerAddress, false);
+
+    const localCfg = global.window.resolveMcBridgeConfig({ dataset: { serverAddress: '192.168.1.50:25565' } });
     assert.strictEqual(localCfg.apiBase, 'http://localhost:3005');
     assert.strictEqual(localCfg.wsUrl, 'ws://localhost:3005');
-    assert.strictEqual(localCfg.serverAddress, 'play.rgfamily.app');
+    assert.strictEqual(localCfg.serverAddress, '192.168.1.50:25565');
+    assert.strictEqual(localCfg.hasExplicitServerAddress, true);
 
     global.window.location = { protocol: 'https:', hostname: 'rgfamily.app', host: 'rgfamily.app' };
     global.window.MC_BRIDGE_CONFIG = { serverAddress: 'mc.custom.example' };
@@ -460,6 +656,16 @@ async function run() {
     assert.strictEqual(remoteCfg.apiBase, '');
     assert.strictEqual(remoteCfg.wsUrl, 'wss://rgfamily.app/ws/mc');
     assert.strictEqual(remoteCfg.serverAddress, 'mc.custom.example');
+    assert.strictEqual(remoteCfg.hasExplicitServerAddress, true);
+
+    assert.deepStrictEqual(
+      global.window.parseMcPlayerLogLine('[12:00:00] [Server thread/INFO]: Alex joined the game'),
+      { event: 'join', name: 'Alex' }
+    );
+    assert.strictEqual(
+      global.window.parseMcPlayerLogLine('[12:00:01] [Server thread/INFO]: <Alex> Steve joined the game'),
+      null
+    );
 
     assert.strictEqual(global.window.formatMcMemoryBytes(0), '0.00 GB');
     assert.strictEqual(global.window.formatMcMemoryBytes(512 * 1024 * 1024), '512 MB');

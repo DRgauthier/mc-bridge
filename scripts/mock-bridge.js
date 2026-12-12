@@ -32,6 +32,7 @@ const {
   removeWhitelistPlayer,
 } = require('../lib/mc-server-files');
 const { parseSizeToBytes, computeUtilizationPercent } = require('../lib/mc-metrics');
+const { resolveServerAddressInfo } = require('../lib/mc-network');
 
 const PORT = Number(process.env.MOCK_BRIDGE_PORT) || 3005;
 
@@ -66,6 +67,8 @@ function createMockBridge(port = PORT, options = {}) {
   let activeRam = DEFAULT_RAM;
   let mockHeapRatio = 0.34;
   let mockTick = 0;
+  let activePlayers = [];
+  const MAX_PLAYERS = 20;
 
   const history = [
     '[08:00:01] [MC-Bridge/INFO]: Minecraft Server Bridge initialized on port ' + port,
@@ -74,6 +77,31 @@ function createMockBridge(port = PORT, options = {}) {
 
   const server = http.createServer(app);
   const wss = new WebSocketServer({ server });
+
+  function buildPlayersSnapshot() {
+    if (!online) {
+      return {
+        online: false,
+        players: [],
+        onlineCount: 0,
+        maxPlayers: MAX_PLAYERS,
+        source: 'offline',
+        timestamp: Date.now(),
+      };
+    }
+
+    const sorted = [...activePlayers].sort((a, b) =>
+      a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })
+    );
+    return {
+      online: true,
+      players: sorted,
+      onlineCount: sorted.length,
+      maxPlayers: MAX_PLAYERS,
+      source: 'mock',
+      timestamp: Date.now(),
+    };
+  }
 
   function buildMockMemory(ramStr) {
     const maxBytes = parseSizeToBytes(ramStr) || parseSizeToBytes(DEFAULT_RAM);
@@ -147,15 +175,34 @@ function createMockBridge(port = PORT, options = {}) {
   function pipeStdinCommand(command) {
     if (!online) return false;
     pushLog(`> ${command}`);
-    if (command.toLowerCase() === 'whitelist reload') {
+    const lower = command.toLowerCase();
+    if (lower === 'whitelist reload') {
       pushLog(`[${timestamp()}] [Server thread/INFO]: Reloaded the whitelist`);
-    } else if (command.toLowerCase() === 'list') {
-      pushLog(`[${timestamp()}] [Server thread/INFO]: There are 2 of a max of 20 players online: Steve, Alex`);
-    } else if (command.toLowerCase().startsWith('say ')) {
+    } else if (lower === 'list') {
+      const names = activePlayers.map((p) => p.name).join(', ');
+      pushLog(
+        `[${timestamp()}] [Server thread/INFO]: There are ${activePlayers.length} of a max of ${MAX_PLAYERS} players online:${names ? ` ${names}` : ''}`
+      );
+    } else if (lower.startsWith('mock-join ')) {
+      const playerName = command.slice(10).trim();
+      if (playerName && !activePlayers.some((p) => p.name.toLowerCase() === playerName.toLowerCase())) {
+        activePlayers.push({ name: playerName });
+        pushLog(`[${timestamp()}] [Server thread/INFO]: ${playerName} joined the game`);
+        broadcast({ type: 'players', ...buildPlayersSnapshot() });
+      }
+    } else if (lower.startsWith('mock-leave ') || lower.startsWith('kick ')) {
+      const rawName = lower.startsWith('mock-leave ') ? command.slice(11).trim() : command.slice(5).trim().split(/\s+/)[0];
+      const idx = activePlayers.findIndex((p) => p.name.toLowerCase() === rawName.toLowerCase());
+      if (idx !== -1) {
+        const [removed] = activePlayers.splice(idx, 1);
+        pushLog(`[${timestamp()}] [Server thread/INFO]: ${removed.name} left the game`);
+        broadcast({ type: 'players', ...buildPlayersSnapshot() });
+      }
+    } else if (lower.startsWith('say ')) {
       pushLog(`[${timestamp()}] [Server thread/INFO]: [Server] ${command.slice(4)}`);
-    } else if (command.toLowerCase() === 'warn-test') {
+    } else if (lower === 'warn-test') {
       pushLog(`[${timestamp()}] [Server thread/WARN]: Can't keep up! Is the server overloaded?`);
-    } else if (command.toLowerCase() === 'err-test') {
+    } else if (lower === 'err-test') {
       pushLog(`[${timestamp()}] [Server thread/ERROR]: Simulated stderr error line`, 'stderr');
     } else {
       pushLog(`[${timestamp()}] [Server thread/INFO]: Executed command "${command}"`);
@@ -168,6 +215,7 @@ function createMockBridge(port = PORT, options = {}) {
     activeRam = ram;
     ws.send(JSON.stringify({ type: 'status', status: online ? 'online' : 'offline', online }));
     ws.send(JSON.stringify({ type: 'metrics', memory: buildMockMemory(ram) }));
+    ws.send(JSON.stringify({ type: 'players', ...buildPlayersSnapshot() }));
     ws.send(JSON.stringify({ type: 'history', lines: history }));
   });
 
@@ -180,12 +228,19 @@ function createMockBridge(port = PORT, options = {}) {
     online = true;
     mockHeapRatio = 0.34;
     mockTick = 0;
+    activePlayers = [
+      { name: 'Steve', uuid: '8667ba71-b85a-4004-af54-457a9734eed7' },
+      { name: 'Alex', uuid: 'ec561538-f3fd-461d-aff5-086b22154bce' },
+    ];
     broadcast({ type: 'status', status: 'online', online: true });
     broadcast({ type: 'metrics', memory: buildMockMemory(ram) });
     pushLog(`[${timestamp()}] [MC-Bridge/INFO]: Launching run.bat with -Xms${ram} -Xmx${ram}`);
     pushLog(`[${timestamp()}] [Server thread/INFO]: Starting Vanilla Minecraft Server (Java 26.2)`);
     pushLog(`[${timestamp()}] [Server thread/INFO]: Loading properties and preparing level "world"`);
     pushLog(`[${timestamp()}] [Server thread/INFO]: Done (1.42s)! For help, type "help"`);
+    pushLog(`[${timestamp()}] [Server thread/INFO]: Steve joined the game`);
+    pushLog(`[${timestamp()}] [Server thread/INFO]: Alex joined the game`);
+    broadcast({ type: 'players', ...buildPlayersSnapshot() });
     return res.json({ ok: true, status: 'online', ram, message: 'Minecraft server started.' });
   });
 
@@ -197,8 +252,10 @@ function createMockBridge(port = PORT, options = {}) {
     pushLog(`[${timestamp()}] [Server thread/INFO]: Stopping the server`);
     pushLog(`[${timestamp()}] [Server thread/INFO]: Saving worlds and chunks for level 'world'`);
     online = false;
+    activePlayers = [];
     broadcast({ type: 'status', status: 'offline', online: false });
     broadcast({ type: 'metrics', memory: buildMockMemory(ram) });
+    broadcast({ type: 'players', ...buildPlayersSnapshot() });
     pushLog(`[${timestamp()}] [MC-Bridge/INFO]: Minecraft process exited cleanly (code 0).`);
     return res.json({ ok: true, status: 'offline', message: 'Minecraft server stopped gracefully.' });
   });
@@ -213,6 +270,32 @@ function createMockBridge(port = PORT, options = {}) {
     }
     pipeStdinCommand(command);
     return res.json({ ok: true, command });
+  });
+
+  // Server connection info endpoint (auto-detects host LAN IP & port)
+  app.get('/api/mc/info', async (_req, res) => {
+    try {
+      const info = await resolveServerAddressInfo({
+        envAddress: options.serverAddress || process.env.MC_SERVER_ADDRESS || '',
+        envHost: process.env.MC_SERVER_HOST || '',
+        envPort: options.mcPort || process.env.MC_SERVER_PORT || 0,
+        serverDir,
+      });
+      return res.json({
+        ok: true,
+        ...info,
+      });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  // Active players endpoint
+  app.get('/api/mc/players', (_req, res) => {
+    return res.json({
+      ok: true,
+      ...buildPlayersSnapshot(),
+    });
   });
 
   // Live Minecraft RAM utilization metrics

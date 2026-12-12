@@ -6,8 +6,9 @@
           <link rel="stylesheet" href="/css/mc-card.css" />
      3. Paste the <section class="mc-card" ...> block below into your hub
         dashboard grid alongside Idler1, Scrapple, and Calendar.
-        Set data-server-address="..." to your Minecraft server IP or domain
-        (or configure window.MC_BRIDGE_CONFIG.serverAddress).
+        The server IP & port are auto-detected from the server computer via
+        GET /api/mc/info (or optionally override with data-server-address="..."
+        or window.MC_BRIDGE_CONFIG.serverAddress).
      4. Include the script before </body>:
           <script src="/js/mc-card.js"></script>
 
@@ -19,7 +20,7 @@
          directly on the <section class="mc-card"> element.
      ========================================================================= -->
 
-<section class="mc-card" data-mc-card data-server-address="mc.rgfamily.app" aria-label="Minecraft Server">
+<section class="mc-card" data-mc-card aria-label="Minecraft Server">
   <div class="mc-card__header">
     <div class="mc-card__identity">
       <div class="mc-card__icon" aria-hidden="true">
@@ -154,6 +155,42 @@
       >
         <div class="mc-ram-meter__committed" data-mc-ram-committed style="width: 0%;"></div>
         <div class="mc-ram-meter__fill" data-mc-ram-fill style="width: 0%;"></div>
+      </div>
+    </div>
+
+    <!-- Active Players Panel -->
+    <div class="mc-players" data-mc-players data-state="offline" aria-label="Active players">
+      <div class="mc-players__header">
+        <span class="mc-players__title">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"></path>
+            <circle cx="9" cy="7" r="4"></circle>
+            <path d="M23 21v-2a4 4 0 0 0-3-3.87"></path>
+            <path d="M16 3.13a4 4 0 0 1 0 7.75"></path>
+          </svg>
+          <span>Active Players</span>
+          <span class="mc-players__count" data-mc-players-count>Offline</span>
+        </span>
+
+        <button
+          type="button"
+          class="mc-btn mc-btn--ghost mc-players__refresh"
+          data-mc-players-refresh
+          aria-label="Refresh active players"
+          title="Refresh active players"
+          disabled
+        >
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="23 4 23 10 17 10"></polyline>
+            <polyline points="1 20 1 14 7 14"></polyline>
+            <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path>
+          </svg>
+          <span>Refresh</span>
+        </button>
+      </div>
+
+      <div class="mc-players__list" data-mc-players-list role="list" aria-live="polite" aria-label="Players currently on the server">
+        <span class="mc-players__empty">Server is offline.</span>
       </div>
     </div>
 

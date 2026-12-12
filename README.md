@@ -15,9 +15,12 @@ Matches the RG Family Hub dark theme (`#12141a` background, `#1c202a` card surfa
 - **Live Minecraft RAM Utilization Meter**
   - Displays real-time RAM usage specifically out of the pool assigned to Minecraft (`-Xmx`), e.g. `2.45 GB / 6.00 GB (41%)`, with a color-coded progress bar (healthy, warning at 70%+, critical at 90%+) and a subtle committed-heap indicator.
   - Inspects the Minecraft `java` process directly via `jcmd <pid> GC.heap_info` (with automatic OS process RSS fallback if `jcmd` is unavailable), works across Windows (`run.bat` -> `cmd.exe` -> `java.exe`) and Linux/macOS, and automatically falls back to local process inspection in `server.js` if `mc-bridge.js` does not yet expose `/api/mc/metrics`.
+- **Active Players Panel**
+  - Displays who is actively connected to the server in real time with online player pills, active count / max slots badge (e.g. `2 / 20 online`), and an on-demand **Refresh** button.
+  - Combines live WebSocket updates (`players` payload + console `joined the game` / `left the game` / `list` parsing) with Minecraft Server List Ping (SLP) TCP queries via `GET /api/mc/players`, so it works both with updated bridges and out-of-the-box with unmodified `mc-bridge.js` instances.
 - **Connection Info Bar with Hidden Eye Toggle**
   - Displays a masked **Server Address** (`••••••••••••••••`) by default with an **Eye** reveal/hide toggle and a one-click **Copy** button.
-  - Configure via `data-server-address="..."` on `<section class="mc-card">` or `window.MC_BRIDGE_CONFIG.serverAddress` (defaults to `mc.rgfamily.app`).
+  - Automatically queries the server computer (`GET /api/mc/info`) to detect its LAN IPv4 address and Minecraft port (from `server.properties` or `25565`) so no personal IP needs to be committed to GitHub. Optionally override locally via `MC_SERVER_ADDRESS` in `.env`, `data-server-address="..."`, or `window.MC_BRIDGE_CONFIG.serverAddress`.
 - **Live Streaming Console (Terminal View)**
   - Fixed-height (`340px`) dark monospace terminal container.
   - Loads initial backlog (`history` payload), appends live `stdout`/`stderr` (`log` payload) with auto-scroll and smart scroll pinning (`Jump to latest ↓`), and includes **Clear Console**.
@@ -69,13 +72,13 @@ npm test
    ```html
    <link rel="stylesheet" href="/css/mc-card.css" />
    ```
-3. Paste `<section class="mc-card" ...>` from [`hub-integration/mc-card-snippet.html`](hub-integration/mc-card-snippet.html) into your hub dashboard (updating `data-server-address="..."` to your server host/IP).
+3. Paste `<section class="mc-card" ...>` from [`hub-integration/mc-card-snippet.html`](hub-integration/mc-card-snippet.html) into your hub dashboard (the server IP & port are auto-detected via `GET /api/mc/info`, or can be overridden locally via `MC_SERVER_ADDRESS` in `.env`).
 4. Load the controller before `</body>`:
    ```html
    <script src="/js/mc-card.js"></script>
    ```
 5. **For remote access over `https://rgfamily.app`**: attach [`hub-integration/hub-proxy-snippet.js`](hub-integration/hub-proxy-snippet.js) to your hub's Express `server.js`.
-6. **To add `/api/mc/metrics`, `/api/mc/ram`, and `/api/mc/whitelist` to your local `mc-bridge.js`**: attach [`hub-integration/mc-bridge-routes-snippet.js`](hub-integration/mc-bridge-routes-snippet.js) (alongside `lib/mc-server-files.js` and `lib/mc-metrics.js`).
+6. **To add `/api/mc/info`, `/api/mc/metrics`, `/api/mc/players`, `/api/mc/ram`, and `/api/mc/whitelist` to your local `mc-bridge.js`**: attach [`hub-integration/mc-bridge-routes-snippet.js`](hub-integration/mc-bridge-routes-snippet.js) (alongside `lib/mc-server-files.js`, `lib/mc-metrics.js`, `lib/mc-players.js`, and `lib/mc-network.js`).
 
 ---
 
@@ -85,8 +88,12 @@ npm test
   - `POST /api/mc/start`
   - `POST /api/mc/stop`
   - `POST /api/mc/command` (`{ "command": "..." }`)
+- **Server Connection Info (Auto-Detected LAN IP & Port)**:
+  - `GET /api/mc/info` -> `{ "ok": true, "serverAddress": "<lan-ip>:25565", "host": "<lan-ip>", "port": 25565, "source": "auto-lan" | "server.properties" | "env" }`
 - **Live RAM Utilization Metrics**:
   - `GET /api/mc/metrics` -> `{ "ok": true, "online": true, "ram": "6G", "memory": { "available": true, "usedBytes": ..., "committedBytes": ..., "maxBytes": ..., "percent": 41.2, "source": "jvm-heap", "gcType": "G1GC" } }`
+- **Active Players**:
+  - `GET /api/mc/players` -> `{ "ok": true, "online": true, "players": [{ "name": "Steve", "uuid": "..." }], "onlineCount": 1, "maxPlayers": 20, "source": "slp" | "console" }`
 - **Dynamic RAM (`run.bat`)**:
   - `GET /api/mc/ram` -> `{ "ok": true, "ram": "6G", "options": ["4G", "6G", "8G", "10G", "12G"] }`
   - `POST /api/mc/ram` (`{ "ram": "8G" }`) -> updates `-Xms` and `-Xmx` in `run.bat` (returns `400` if online)
@@ -97,5 +104,6 @@ npm test
 - **WebSocket Payloads**:
   - `{ "type": "status", "status": "online" | "offline" }`
   - `{ "type": "metrics", "memory": { "usedBytes": ..., "committedBytes": ..., "maxBytes": ..., "percent": ... } }`
+  - `{ "type": "players", "online": true, "players": [{ "name": "Steve" }], "onlineCount": 1, "maxPlayers": 20 }`
   - `{ "type": "history", "lines": ["..."] }`
   - `{ "type": "log", "line": "...", "stream": "stdout" | "stderr" }`

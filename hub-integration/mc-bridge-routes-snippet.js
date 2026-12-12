@@ -40,10 +40,28 @@ const {
   removeWhitelistPlayer,
 } = require('../lib/mc-server-files');
 const { createMemorySampler } = require('../lib/mc-metrics');
+const {
+  DEFAULT_MC_HOST,
+  DEFAULT_MC_PORT,
+  createPlayerTracker,
+  createPlayerSampler,
+} = require('../lib/mc-players');
+const { resolveServerAddressInfo } = require('../lib/mc-network');
 
 function attachMcManagementRoutes(
   app,
-  { serverDir, isOnline, getProcessPid, getProcess, sendStdin, fetchImpl = global.fetch }
+  {
+    serverDir,
+    isOnline,
+    getProcessPid,
+    getProcess,
+    sendStdin,
+    serverAddress = process.env.MC_SERVER_ADDRESS || '',
+    mcHost = DEFAULT_MC_HOST,
+    mcPort = 0,
+    playerTracker = createPlayerTracker(),
+    fetchImpl = global.fetch,
+  }
 ) {
   if (!serverDir) {
     throw new Error('attachMcManagementRoutes requires options.serverDir');
@@ -70,6 +88,29 @@ function attachMcManagementRoutes(
     online: checkOnline(),
   }));
 
+  const samplePlayers = createPlayerSampler(() => ({
+    host: mcHost,
+    port: mcPort || (serverDir ? 0 : DEFAULT_MC_PORT),
+    serverDir,
+    online: checkOnline(),
+    tracker: playerTracker,
+  }));
+
+  // GET /api/mc/info — auto-detects the server computer's LAN IP & port
+  app.get('/api/mc/info', async (_req, res) => {
+    try {
+      const info = await resolveServerAddressInfo({
+        envAddress: serverAddress,
+        envHost: process.env.MC_SERVER_HOST || '',
+        envPort: mcPort || process.env.MC_SERVER_PORT || 0,
+        serverDir,
+      });
+      res.json({ ok: true, ...info });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
   // GET /api/mc/metrics
   app.get('/api/mc/metrics', async (_req, res) => {
     try {
@@ -82,6 +123,19 @@ function attachMcManagementRoutes(
         online: checkOnline(),
         ram,
         memory,
+      });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  // GET /api/mc/players
+  app.get('/api/mc/players', async (_req, res) => {
+    try {
+      const snapshot = await samplePlayers();
+      res.json({
+        ok: true,
+        ...snapshot,
       });
     } catch (err) {
       res.status(500).json({ ok: false, error: err.message });
@@ -165,6 +219,8 @@ function attachMcManagementRoutes(
       res.status(err.statusCode || 500).json({ ok: false, error: err.message });
     }
   });
+
+  return { playerTracker, samplePlayers, sampleMemory };
 }
 
 function startMetricsBroadcast({

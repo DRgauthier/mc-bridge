@@ -18,6 +18,13 @@ const {
   removeWhitelistPlayer,
 } = require('./lib/mc-server-files');
 const { createMemorySampler } = require('./lib/mc-metrics');
+const {
+  DEFAULT_MC_HOST,
+  DEFAULT_MC_PORT,
+  createPlayerTracker,
+  createPlayerSampler,
+} = require('./lib/mc-players');
+const { resolveServerAddressInfo } = require('./lib/mc-network');
 
 const PORT = Number(process.env.PORT) || 3006;
 const BRIDGE_URL = (process.env.BRIDGE_URL || 'http://localhost:3005').replace(/\/+$/, '');
@@ -25,6 +32,12 @@ const MC_SERVER_DIR = process.env.MC_SERVER_DIR ? path.resolve(process.env.MC_SE
 const parsedBridge = new URL(BRIDGE_URL);
 const BRIDGE_WS_URL = `${parsedBridge.protocol === 'https:' ? 'wss:' : 'ws:'}//${parsedBridge.host}`;
 const BRIDGE_IS_LOCAL = ['localhost', '127.0.0.1', '::1', '[::1]'].includes(parsedBridge.hostname);
+const MC_SERVER_ADDRESS = (process.env.MC_SERVER_ADDRESS || '').trim();
+const MC_SERVER_HOST = (
+  process.env.MC_SERVER_HOST ||
+  (BRIDGE_IS_LOCAL ? DEFAULT_MC_HOST : parsedBridge.hostname)
+).trim();
+const MC_SERVER_PORT = Number(process.env.MC_SERVER_PORT) || 0;
 
 const app = express();
 app.set('trust proxy', true);
@@ -52,6 +65,7 @@ app.get('/api/health', (_req, res) => {
 let trackedBridgeOnline = false;
 let trackedBridgeOnlineKnown = false;
 let trackedBridgeRam = DEFAULT_RAM;
+const localPlayerTracker = createPlayerTracker();
 
 function trackBridgeStatusFromMessage(raw) {
   try {
@@ -60,9 +74,11 @@ function trackBridgeStatusFromMessage(raw) {
     if (typeof payload.online === 'boolean') {
       trackedBridgeOnline = payload.online;
       trackedBridgeOnlineKnown = true;
+      if (!payload.online) localPlayerTracker.clear();
     } else if (typeof payload.running === 'boolean') {
       trackedBridgeOnline = payload.running;
       trackedBridgeOnlineKnown = true;
+      if (!payload.running) localPlayerTracker.clear();
     } else if (typeof payload.status === 'string') {
       const s = payload.status.toLowerCase();
       if (s === 'online' || s === 'running') {
@@ -72,10 +88,36 @@ function trackBridgeStatusFromMessage(raw) {
       if (s === 'offline' || s === 'stopped') {
         trackedBridgeOnline = false;
         trackedBridgeOnlineKnown = true;
+        localPlayerTracker.clear();
       }
     }
     if (typeof payload.ram === 'string' && payload.ram.trim()) {
       trackedBridgeRam = payload.ram.trim().toUpperCase();
+    }
+
+    const type = typeof payload.type === 'string' ? payload.type.toLowerCase() : '';
+    if (type === 'history' || type === 'init') {
+      const rawHistory = payload.lines ?? payload.history ?? payload.logs;
+      if (Array.isArray(rawHistory)) {
+        localPlayerTracker.processHistory(rawHistory);
+      }
+    } else if (type === 'log' || type === 'stdout') {
+      const line = payload.line ?? payload.message ?? payload.text ?? payload.data ?? '';
+      if (typeof line === 'string' && line) {
+        localPlayerTracker.processLine(line);
+      }
+    } else if (type === 'players' && Array.isArray(payload.players)) {
+      localPlayerTracker.applyServerPing({
+        onlineCount: Number.isFinite(Number(payload.onlineCount))
+          ? Number(payload.onlineCount)
+          : payload.players.length,
+        maxPlayers: Number.isFinite(Number(payload.maxPlayers))
+          ? Number(payload.maxPlayers)
+          : null,
+        sample: payload.players.map((p) =>
+          typeof p === 'string' ? { name: p, uuid: null } : { name: p?.name || '', uuid: p?.uuid || null }
+        ),
+      });
     }
   } catch (_err) {
     // Ignore non-JSON frames
@@ -101,6 +143,14 @@ const localMemorySampler = createMemorySampler(() => ({
   runBatPath: MC_SERVER_DIR ? path.join(MC_SERVER_DIR, 'run.bat') : '',
   fallbackMaxRam: trackedBridgeRam,
   online: trackedBridgeOnlineKnown ? trackedBridgeOnline : null,
+}));
+
+const localPlayerSampler = createPlayerSampler(() => ({
+  host: MC_SERVER_HOST,
+  port: MC_SERVER_PORT || (MC_SERVER_DIR ? 0 : DEFAULT_MC_PORT),
+  serverDir: MC_SERVER_DIR,
+  online: trackedBridgeOnlineKnown ? trackedBridgeOnline : null,
+  tracker: localPlayerTracker,
 }));
 
 // ---------------------------------------------------------------------------
@@ -174,6 +224,96 @@ app.get('/api/mc/metrics', async (_req, res) => {
   }
 
   return res.status(404).json({ ok: false, error: 'Metrics endpoint not available on bridge.' });
+});
+
+// ---------------------------------------------------------------------------
+// Active Minecraft Players (/api/mc/players)
+// Proxies to BRIDGE_URL/api/mc/players first; falls back to Minecraft Server
+// List Ping (SLP) + tracked console join/leave/list events if unavailable.
+// ---------------------------------------------------------------------------
+
+app.get('/api/mc/players', async (_req, res) => {
+  try {
+    const upstreamRes = await fetch(`${BRIDGE_URL}/api/mc/players`, {
+      method: 'GET',
+      signal: AbortSignal.timeout(4000),
+    });
+
+    if (upstreamRes.ok) {
+      const data = await upstreamRes.json();
+      if (data && typeof data === 'object' && Array.isArray(data.players)) {
+        return res.json(data);
+      }
+    }
+
+    if (upstreamRes.status !== 404 && upstreamRes.status !== 501 && !BRIDGE_IS_LOCAL && !MC_SERVER_DIR) {
+      return res.status(upstreamRes.status).json({
+        ok: false,
+        error: `Bridge players endpoint returned HTTP ${upstreamRes.status}`,
+      });
+    }
+  } catch (_err) {
+    if (!BRIDGE_IS_LOCAL && !MC_SERVER_DIR) {
+      return res.status(502).json({
+        ok: false,
+        error: `Unable to reach Minecraft Server Bridge at ${BRIDGE_URL}`,
+      });
+    }
+  }
+
+  try {
+    const snapshot = await localPlayerSampler({ force: true });
+    return res.json({
+      ok: true,
+      ...snapshot,
+    });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Server Connection Info (/api/mc/info)
+// Dynamically queries the Minecraft server computer (bridge /api/mc/info) or
+// auto-detects this host's LAN IPv4 + Minecraft port so no IP is hardcoded.
+// ---------------------------------------------------------------------------
+
+app.get('/api/mc/info', async (_req, res) => {
+  if (MC_SERVER_ADDRESS) {
+    const info = await resolveServerAddressInfo({
+      envAddress: MC_SERVER_ADDRESS,
+      envPort: MC_SERVER_PORT,
+      serverDir: MC_SERVER_DIR,
+    });
+    return res.json({ ok: true, ...info });
+  }
+
+  try {
+    const upstreamRes = await fetch(`${BRIDGE_URL}/api/mc/info`, {
+      method: 'GET',
+      signal: AbortSignal.timeout(3000),
+    });
+
+    if (upstreamRes.ok) {
+      const data = await upstreamRes.json();
+      if (data && typeof data === 'object' && typeof data.serverAddress === 'string' && data.serverAddress.trim()) {
+        return res.json(data);
+      }
+    }
+  } catch (_err) {
+    // Fall back to local LAN IP / bridge host detection below
+  }
+
+  try {
+    const info = await resolveServerAddressInfo({
+      envHost: BRIDGE_IS_LOCAL ? (process.env.MC_SERVER_HOST || '') : parsedBridge.hostname,
+      envPort: MC_SERVER_PORT,
+      serverDir: MC_SERVER_DIR,
+    });
+    return res.json({ ok: true, ...info });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err.message });
+  }
 });
 
 if (MC_SERVER_DIR) {

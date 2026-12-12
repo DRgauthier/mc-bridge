@@ -5,10 +5,11 @@
   const MAX_CMD_HISTORY = 50;
   const SCROLL_PIN_THRESHOLD_PX = 36;
   const MASKED_ADDRESS_TEXT = '••••••••••••••••';
-  const DEFAULT_SERVER_ADDRESS = 'mc.rgfamily.app';
   const DEFAULT_RAM = '6G';
   const METRICS_POLL_INTERVAL_MS = 3000;
   const WS_METRICS_FRESH_MS = 5000;
+  const PLAYERS_POLL_INTERVAL_MS = 5000;
+  const WS_PLAYERS_FRESH_MS = 8000;
   const BYTES_PER_MB = 1024 * 1024;
   const BYTES_PER_GB = 1024 * 1024 * 1024;
   const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]', '']);
@@ -31,11 +32,12 @@
     const explicitApiBase = options.apiBase ?? dataset.apiBase ?? globalCfg.apiBase;
     const explicitWsUrl = options.wsUrl ?? dataset.wsUrl ?? globalCfg.wsUrl;
     const wsPath = options.wsPath ?? dataset.wsPath ?? globalCfg.wsPath ?? '/ws/mc';
-    const serverAddress =
-      options.serverAddress ??
-      dataset.serverAddress ??
-      globalCfg.serverAddress ??
-      DEFAULT_SERVER_ADDRESS;
+    const explicitServerAddress =
+      options.serverAddress ?? dataset.serverAddress ?? globalCfg.serverAddress ?? '';
+    const serverAddress = typeof explicitServerAddress === 'string'
+      ? explicitServerAddress.trim()
+      : '';
+    const hasExplicitServerAddress = Boolean(serverAddress);
 
     const local = isLocalEnvironment();
 
@@ -60,7 +62,7 @@
       wsUrl = `${wsProto}//${window.location.host}${normalizedPath}`;
     }
 
-    return { apiBase, wsUrl, serverAddress, isLocal: local };
+    return { apiBase, wsUrl, serverAddress, hasExplicitServerAddress, isLocal: local };
   }
 
   function normalizeOnlineFlag(value) {
@@ -163,6 +165,66 @@
     return '';
   }
 
+  // eslint-disable-next-line no-control-regex
+  const ANSI_ESCAPE_RE = /\x1b\[[0-9;]*m/g;
+  const MC_LOG_PREFIX_RE = /^(?:\[[^\]]+\]\s*)+:\s*(.+)$/;
+  const MC_PLAYER_JOIN_RE = /^([A-Za-z0-9_]{2,16}) joined the game$/;
+  const MC_PLAYER_LEAVE_RE = /^([A-Za-z0-9_]{2,16}) left the game$/;
+  const MC_PLAYER_LIST_RE = /^There are (\d+)(?:\s+of a max of\s+|\s*\/\s*)(\d+) players online:(.*)$/i;
+  const MC_PLAYER_ENTRY_RE = /^([A-Za-z0-9_]{2,16})(?:\s*\(([0-9a-fA-F-]{32,36})\))?$/;
+  const MC_SERVER_RESET_RE = /^(?:Stopping the server|Stopping server|Starting minecraft server version\b)/i;
+
+  function parsePlayerLogLine(rawLine) {
+    if (typeof rawLine !== 'string' || !rawLine.trim()) return null;
+    const cleaned = rawLine.replace(ANSI_ESCAPE_RE, '').trim();
+    const prefixMatch = cleaned.match(MC_LOG_PREFIX_RE);
+    if (!prefixMatch) return null;
+
+    const body = prefixMatch[1].trim();
+    if (!body) return null;
+
+    const joinMatch = body.match(MC_PLAYER_JOIN_RE);
+    if (joinMatch) {
+      return { event: 'join', name: joinMatch[1] };
+    }
+
+    const leaveMatch = body.match(MC_PLAYER_LEAVE_RE);
+    if (leaveMatch) {
+      return { event: 'leave', name: leaveMatch[1] };
+    }
+
+    const listMatch = body.match(MC_PLAYER_LIST_RE);
+    if (listMatch) {
+      const onlineCount = Number(listMatch[1]);
+      const maxPlayers = Number(listMatch[2]);
+      const namesRaw = (listMatch[3] || '').trim();
+      const players = [];
+      if (namesRaw) {
+        for (const token of namesRaw.split(',')) {
+          const entryMatch = token.trim().match(MC_PLAYER_ENTRY_RE);
+          if (entryMatch) {
+            players.push({
+              name: entryMatch[1],
+              uuid: entryMatch[2] || null,
+            });
+          }
+        }
+      }
+      return {
+        event: 'list',
+        onlineCount: Number.isFinite(onlineCount) ? onlineCount : players.length,
+        maxPlayers: Number.isFinite(maxPlayers) ? maxPlayers : null,
+        players,
+      };
+    }
+
+    if (MC_SERVER_RESET_RE.test(body)) {
+      return { event: 'reset' };
+    }
+
+    return null;
+  }
+
   async function copyTextToClipboard(text) {
     if (typeof navigator !== 'undefined' && navigator.clipboard && navigator.clipboard.writeText) {
       await navigator.clipboard.writeText(text);
@@ -199,6 +261,16 @@
       this.lastWsMetricsAt = 0;
       this.metricsFetching = false;
       this.metricsUseSameOriginFallback = false;
+      this.activePlayers = new Map();
+      this.activePlayersCount = 0;
+      this.maxPlayers = null;
+      this.hasAuthoritativePlayers = false;
+      this.lastWsPlayersAt = 0;
+      this.playersFetching = false;
+      this.playersUseSameOriginFallback = false;
+      this.serverAddress = this.config.serverAddress || '';
+      this.serverAddressLoading = !this.serverAddress;
+      this.infoUseSameOriginFallback = false;
       this.isAddressVisible = false;
       this.whitelist = [];
       this.wsConnected = false;
@@ -210,6 +282,7 @@
       this.reconnectTimer = null;
       this.reconnectAttempt = 0;
       this.metricsPollTimer = null;
+      this.playersPollTimer = null;
       this.feedbackTimer = null;
       this.whitelistFeedbackTimer = null;
       this.copyResetTimer = null;
@@ -237,6 +310,12 @@
       this.elRamTrack = rootEl.querySelector('[data-mc-ram-track]');
       this.elRamCommitted = rootEl.querySelector('[data-mc-ram-committed]');
       this.elRamFill = rootEl.querySelector('[data-mc-ram-fill]');
+
+      // DOM elements — active players panel
+      this.elPlayers = rootEl.querySelector('[data-mc-players]');
+      this.elPlayersCount = rootEl.querySelector('[data-mc-players-count]');
+      this.elPlayersList = rootEl.querySelector('[data-mc-players-list]');
+      this.elPlayersRefresh = rootEl.querySelector('[data-mc-players-refresh]');
 
       // DOM elements — connection info bar
       this.elAddressValue = rootEl.querySelector('[data-mc-address-value]');
@@ -271,6 +350,9 @@
       this.connectWebSocket();
       this.loadRam();
       this.loadWhitelist();
+      if (!this.config.hasExplicitServerAddress) {
+        this.loadServerInfo();
+      }
     }
 
     bindEvents() {
@@ -285,6 +367,7 @@
         this.renderAddress();
       };
       this._onAddressCopy = () => this.copyServerAddress();
+      this._onPlayersRefresh = () => this.refreshPlayers();
       this._onClearClick = () => this.clearConsole();
       this._onJumpClick = () => {
         this.autoScroll = true;
@@ -335,6 +418,9 @@
       if (this.elRamSelect) this.elRamSelect.addEventListener('change', this._onRamChange);
       if (this.elAddressToggle) this.elAddressToggle.addEventListener('click', this._onAddressToggle);
       if (this.elAddressCopy) this.elAddressCopy.addEventListener('click', this._onAddressCopy);
+      if (this.elPlayersRefresh) {
+        this.elPlayersRefresh.addEventListener('click', this._onPlayersRefresh);
+      }
       if (this.elClearBtn) this.elClearBtn.addEventListener('click', this._onClearClick);
       if (this.elJumpBtn) this.elJumpBtn.addEventListener('click', this._onJumpClick);
       if (this.elViewport) {
@@ -395,11 +481,19 @@
 
       if (!nextOnline) {
         this.stopMetricsPolling();
+        this.stopPlayersPolling();
         this.memoryMetrics = null;
+        this.activePlayers.clear();
+        this.activePlayersCount = 0;
+        this.hasAuthoritativePlayers = false;
       } else {
         this.startMetricsPolling();
+        this.startPlayersPolling();
         if (changed && Date.now() - this.lastWsMetricsAt > WS_METRICS_FRESH_MS) {
           this.loadMetrics();
+        }
+        if (changed && Date.now() - this.lastWsPlayersAt > WS_PLAYERS_FRESH_MS) {
+          this.loadPlayers();
         }
       }
 
@@ -408,9 +502,15 @@
 
     renderAddress() {
       if (this.elAddressValue) {
-        this.elAddressValue.textContent = this.isAddressVisible
-          ? this.config.serverAddress
-          : MASKED_ADDRESS_TEXT;
+        if (!this.isAddressVisible) {
+          this.elAddressValue.textContent = MASKED_ADDRESS_TEXT;
+        } else if (this.serverAddress) {
+          this.elAddressValue.textContent = this.serverAddress;
+        } else {
+          this.elAddressValue.textContent = this.serverAddressLoading
+            ? 'Detecting server IP...'
+            : 'Unavailable';
+        }
         this.elAddressValue.dataset.masked = String(!this.isAddressVisible);
       }
       if (this.elAddressToggle) {
@@ -427,9 +527,63 @@
       if (this.elAddressEyeClosed) this.elAddressEyeClosed.hidden = !this.isAddressVisible;
     }
 
-    async copyServerAddress() {
+    applyServerAddress(address) {
+      if (this.config.hasExplicitServerAddress) return;
+      const trimmed = typeof address === 'string' ? address.trim() : '';
+      if (!trimmed) return;
+      this.serverAddress = trimmed;
+      this.serverAddressLoading = false;
+      this.renderAddress();
+    }
+
+    async loadServerInfo() {
+      if (this.destroyed || this.config.hasExplicitServerAddress) return;
+      this.serverAddressLoading = !this.serverAddress;
+      this.renderAddress();
+
       try {
-        await copyTextToClipboard(this.config.serverAddress);
+        const base = this.infoUseSameOriginFallback ? '' : this.config.apiBase;
+        let res = await fetch(`${base}/api/mc/info`, { method: 'GET' });
+
+        if (
+          res.status === 404 &&
+          !this.infoUseSameOriginFallback &&
+          this.config.apiBase &&
+          typeof window !== 'undefined' &&
+          window.location &&
+          window.location.origin !== this.config.apiBase
+        ) {
+          const fallbackRes = await fetch('/api/mc/info', { method: 'GET' });
+          if (fallbackRes.ok) {
+            this.infoUseSameOriginFallback = true;
+            res = fallbackRes;
+          }
+        }
+
+        if (res.ok) {
+          const body = await this.parseResponseBody(res);
+          if (body && typeof body === 'object' && typeof body.serverAddress === 'string' && body.serverAddress.trim()) {
+            this.serverAddress = body.serverAddress.trim();
+          }
+        }
+      } catch (_err) {
+        // Retry automatically on WebSocket open or next copy click
+      } finally {
+        this.serverAddressLoading = false;
+        this.renderAddress();
+      }
+    }
+
+    async copyServerAddress() {
+      if (!this.serverAddress && !this.config.hasExplicitServerAddress) {
+        await this.loadServerInfo();
+      }
+      if (!this.serverAddress) {
+        this.setFeedback('Server address is not available yet.', 'error', 4000);
+        return;
+      }
+      try {
+        await copyTextToClipboard(this.serverAddress);
         if (this.elAddressCopyLabel) {
           this.elAddressCopyLabel.textContent = 'Copied!';
         }
@@ -500,6 +654,7 @@
       }
 
       this.renderMemoryMetrics();
+      this.renderActivePlayers();
     }
 
     applyMemoryMetrics(memory) {
@@ -683,6 +838,272 @@
       }
     }
 
+    applyPlayersSnapshot(snapshot, { authoritative = true } = {}) {
+      if (!snapshot || typeof snapshot !== 'object') return;
+
+      if (Number.isFinite(Number(snapshot.maxPlayers)) && Number(snapshot.maxPlayers) > 0) {
+        this.maxPlayers = Number(snapshot.maxPlayers);
+      }
+
+      if (snapshot.online === false || !this.isOnline) {
+        this.activePlayers.clear();
+        this.activePlayersCount = 0;
+        this.renderActivePlayers();
+        return;
+      }
+
+      const incomingList = Array.isArray(snapshot.players) ? snapshot.players : null;
+      const incomingCount = Number.isFinite(Number(snapshot.onlineCount))
+        ? Math.max(0, Number(snapshot.onlineCount))
+        : incomingList
+          ? incomingList.length
+          : this.activePlayers.size;
+
+      if (incomingList) {
+        this.activePlayers.clear();
+        for (const item of incomingList) {
+          const name = typeof item === 'string' ? item.trim() : (item && typeof item.name === 'string' ? item.name.trim() : '');
+          if (!name) continue;
+          const uuid = item && typeof item === 'object' && typeof item.uuid === 'string' ? item.uuid : null;
+          this.activePlayers.set(name.toLowerCase(), { name, uuid });
+        }
+      }
+
+      this.activePlayersCount = Math.max(incomingCount, this.activePlayers.size);
+      if (authoritative) {
+        this.hasAuthoritativePlayers = true;
+      }
+      this.renderActivePlayers();
+    }
+
+    processPlayerLogEntries(entries, { fromHistory = false } = {}) {
+      if (!Array.isArray(entries) || entries.length === 0) return;
+      if (fromHistory && this.hasAuthoritativePlayers) return;
+
+      let changed = false;
+      if (fromHistory) {
+        this.activePlayers.clear();
+        this.activePlayersCount = 0;
+      }
+
+      for (const entry of entries) {
+        if (!entry || entry.stream === 'stderr' || entry.stream === 'cmd' || entry.stream === 'system') {
+          continue;
+        }
+        const parsed = parsePlayerLogLine(entry.text);
+        if (!parsed) continue;
+
+        if (parsed.event === 'reset') {
+          if (this.activePlayers.size > 0 || this.activePlayersCount > 0) {
+            this.activePlayers.clear();
+            this.activePlayersCount = 0;
+            changed = true;
+          }
+        } else if (parsed.event === 'join') {
+          const key = parsed.name.toLowerCase();
+          if (!this.activePlayers.has(key)) {
+            this.activePlayers.set(key, { name: parsed.name, uuid: null });
+            changed = true;
+          }
+          this.activePlayersCount = Math.max(this.activePlayers.size, this.activePlayersCount);
+        } else if (parsed.event === 'leave') {
+          if (this.activePlayers.delete(parsed.name.toLowerCase())) {
+            changed = true;
+          }
+          this.activePlayersCount = this.activePlayers.size;
+        } else if (parsed.event === 'list') {
+          this.activePlayers.clear();
+          for (const p of parsed.players) {
+            this.activePlayers.set(p.name.toLowerCase(), { name: p.name, uuid: p.uuid || null });
+          }
+          if (parsed.maxPlayers !== null) {
+            this.maxPlayers = parsed.maxPlayers;
+          }
+          this.activePlayersCount = Math.max(parsed.onlineCount, this.activePlayers.size);
+          changed = true;
+        }
+      }
+
+      if (changed || fromHistory) {
+        if (!this.isOnline) {
+          this.activePlayers.clear();
+          this.activePlayersCount = 0;
+        }
+        this.renderActivePlayers();
+      }
+    }
+
+    renderActivePlayers() {
+      if (!this.elPlayers) return;
+
+      if (this.elPlayersRefresh) {
+        this.elPlayersRefresh.disabled = !this.isOnline || this.playersFetching;
+        this.elPlayersRefresh.dataset.loading = String(Boolean(this.playersFetching));
+      }
+
+      if (!this.isOnline) {
+        this.elPlayers.dataset.state = 'offline';
+        if (this.elPlayersCount) this.elPlayersCount.textContent = 'Offline';
+        if (this.elPlayersList) {
+          this.elPlayersList.textContent = '';
+          const empty = document.createElement('span');
+          empty.className = 'mc-players__empty';
+          empty.textContent = 'Server is offline.';
+          this.elPlayersList.appendChild(empty);
+        }
+        return;
+      }
+
+      const listedPlayers = Array.from(this.activePlayers.values()).sort((a, b) =>
+        a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })
+      );
+      const totalOnline = Math.max(this.activePlayersCount, listedPlayers.length);
+
+      this.elPlayers.dataset.state = totalOnline > 0 ? 'active' : 'empty';
+
+      if (this.elPlayersCount) {
+        this.elPlayersCount.textContent =
+          this.maxPlayers && this.maxPlayers > 0
+            ? `${totalOnline} / ${this.maxPlayers} online`
+            : `${totalOnline} online`;
+      }
+
+      if (!this.elPlayersList) return;
+      this.elPlayersList.textContent = '';
+
+      if (totalOnline === 0) {
+        const empty = document.createElement('span');
+        empty.className = 'mc-players__empty';
+        empty.textContent = 'No players currently online.';
+        this.elPlayersList.appendChild(empty);
+        return;
+      }
+
+      const fragment = document.createDocumentFragment();
+      for (const player of listedPlayers) {
+        const chip = document.createElement('span');
+        chip.className = 'mc-players__chip';
+        chip.setAttribute('role', 'listitem');
+        if (player.uuid) {
+          chip.title = `${player.name} • UUID: ${player.uuid}`;
+        }
+
+        const dot = document.createElement('span');
+        dot.className = 'mc-players__chip-dot';
+        dot.setAttribute('aria-hidden', 'true');
+        chip.appendChild(dot);
+
+        const nameEl = document.createElement('span');
+        nameEl.textContent = player.name;
+        chip.appendChild(nameEl);
+
+        fragment.appendChild(chip);
+      }
+
+      const unlistedCount = totalOnline - listedPlayers.length;
+      if (unlistedCount > 0) {
+        const unlisted = document.createElement('span');
+        unlisted.className = 'mc-players__chip mc-players__chip--unlisted';
+        unlisted.setAttribute('role', 'listitem');
+        unlisted.title = 'Player has hidden their username from server listings';
+
+        const dot = document.createElement('span');
+        dot.className = 'mc-players__chip-dot';
+        dot.setAttribute('aria-hidden', 'true');
+        unlisted.appendChild(dot);
+
+        const label = document.createElement('span');
+        label.textContent =
+          listedPlayers.length > 0
+            ? `+${unlistedCount} unlisted`
+            : `${unlistedCount} ${unlistedCount === 1 ? 'player' : 'players'} online`;
+        unlisted.appendChild(label);
+
+        fragment.appendChild(unlisted);
+      }
+
+      this.elPlayersList.appendChild(fragment);
+    }
+
+    startPlayersPolling() {
+      if (this.destroyed || !this.elPlayers || this.playersPollTimer) return;
+      this.playersPollTimer = setInterval(() => {
+        if (this.destroyed || !this.isOnline) {
+          this.stopPlayersPolling();
+          return;
+        }
+        if (typeof document !== 'undefined' && document.hidden) return;
+        if (Date.now() - this.lastWsPlayersAt < WS_PLAYERS_FRESH_MS) return;
+        this.loadPlayers();
+      }, PLAYERS_POLL_INTERVAL_MS);
+    }
+
+    stopPlayersPolling() {
+      if (this.playersPollTimer) {
+        clearInterval(this.playersPollTimer);
+        this.playersPollTimer = null;
+      }
+    }
+
+    async loadPlayers({ allowListFallback = false } = {}) {
+      if (!this.elPlayers || this.destroyed || this.playersFetching || !this.isOnline) return;
+      this.playersFetching = true;
+      this.renderActivePlayers();
+
+      let endpointMissing = false;
+      try {
+        const base = this.playersUseSameOriginFallback ? '' : this.config.apiBase;
+        let res = await fetch(`${base}/api/mc/players`, { method: 'GET' });
+
+        if (
+          res.status === 404 &&
+          !this.playersUseSameOriginFallback &&
+          this.config.apiBase &&
+          typeof window !== 'undefined' &&
+          window.location &&
+          window.location.origin !== this.config.apiBase
+        ) {
+          const fallbackRes = await fetch('/api/mc/players', { method: 'GET' });
+          if (fallbackRes.ok) {
+            this.playersUseSameOriginFallback = true;
+            res = fallbackRes;
+          }
+        }
+
+        if (res.status === 404 || res.status === 501) {
+          endpointMissing = true;
+        } else if (res.ok) {
+          const body = await this.parseResponseBody(res);
+          if (body && typeof body === 'object' && Array.isArray(body.players)) {
+            this.applyPlayersSnapshot(body, { authoritative: true });
+          }
+        }
+      } catch (_err) {
+        // Ignore transient network errors; live console logs & next poll will keep state synced
+      } finally {
+        this.playersFetching = false;
+        this.renderActivePlayers();
+      }
+
+      // If user explicitly clicked Refresh and the bridge doesn't expose /api/mc/players yet,
+      // issue a `list` command so the live console parser syncs the authoritative roster.
+      if (allowListFallback && endpointMissing && this.isOnline && !this.destroyed) {
+        try {
+          await fetch(`${this.config.apiBase}/api/mc/command`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ command: 'list' }),
+          });
+        } catch (_err) {
+          // Ignore if command fails
+        }
+      }
+    }
+
+    refreshPlayers() {
+      return this.loadPlayers({ allowListFallback: true });
+    }
+
     connectWebSocket() {
       if (this.destroyed) return;
       if (this.reconnectTimer) {
@@ -707,12 +1128,17 @@
         if (this.destroyed || this.ws !== socket) return;
         this.wsConnected = true;
         this.reconnectAttempt = 0;
+        this.hasAuthoritativePlayers = false;
         const targetLabel = this.config.isLocal ? 'localhost:3005' : window.location.host;
         this.setWsStatus('connected', `Live stream • ${targetLabel}`);
         this.loadRam();
         this.loadWhitelist();
+        if (!this.config.hasExplicitServerAddress) {
+          this.loadServerInfo();
+        }
         if (this.isOnline) {
           this.loadMetrics();
+          this.loadPlayers();
         }
       });
 
@@ -750,7 +1176,9 @@
       try {
         payload = JSON.parse(rawData);
       } catch (_err) {
-        this.appendLines(normalizeLogItem(String(rawData), 'stdout'));
+        const entries = normalizeLogItem(String(rawData), 'stdout');
+        this.appendLines(entries);
+        this.processPlayerLogEntries(entries);
         return;
       }
 
@@ -760,10 +1188,23 @@
 
       const type = typeof payload.type === 'string' ? payload.type.toLowerCase() : '';
 
+      if (type === 'info') {
+        if (typeof payload.serverAddress === 'string') {
+          this.applyServerAddress(payload.serverAddress);
+        }
+        return;
+      }
+
       if (type === 'metrics' || type === 'ram_usage') {
         this.lastWsMetricsAt = Date.now();
         const mem = payload.memory || payload;
         this.applyMemoryMetrics(mem);
+        return;
+      }
+
+      if (type === 'players') {
+        this.lastWsPlayersAt = Date.now();
+        this.applyPlayersSnapshot(payload, { authoritative: true });
         return;
       }
 
@@ -775,6 +1216,13 @@
         if (payload.memory && typeof payload.memory === 'object') {
           this.lastWsMetricsAt = Date.now();
           this.applyMemoryMetrics(payload.memory);
+        }
+        if (Array.isArray(payload.players)) {
+          this.lastWsPlayersAt = Date.now();
+          this.applyPlayersSnapshot(payload, { authoritative: true });
+        }
+        if (typeof payload.serverAddress === 'string') {
+          this.applyServerAddress(payload.serverAddress);
         }
       }
 
@@ -806,12 +1254,17 @@
         const defaultStream = type === 'stderr' ? 'stderr' : (payload.stream || 'stdout');
         const entries = normalizeLogItem(payload, defaultStream);
         this.appendLines(entries);
+        if (defaultStream !== 'stderr') {
+          this.processPlayerLogEntries(entries);
+        }
         return;
       }
 
       if ('line' in payload || 'message' in payload || 'data' in payload) {
         if (type !== 'status') {
-          this.appendLines(normalizeLogItem(payload, payload.stream || 'stdout'));
+          const entries = normalizeLogItem(payload, payload.stream || 'stdout');
+          this.appendLines(entries);
+          this.processPlayerLogEntries(entries);
         }
       }
     }
@@ -827,6 +1280,8 @@
       } else if (typeof rawHistory === 'string') {
         entries.push(...normalizeLogItem(rawHistory, 'stdout'));
       }
+
+      this.processPlayerLogEntries(entries, { fromHistory: true });
 
       if (entries.length === 0) {
         this.updateEmptyState();
@@ -1197,6 +1652,7 @@
     destroy() {
       this.destroyed = true;
       this.stopMetricsPolling();
+      this.stopPlayersPolling();
       if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
       if (this.feedbackTimer) clearTimeout(this.feedbackTimer);
       if (this.whitelistFeedbackTimer) clearTimeout(this.whitelistFeedbackTimer);
@@ -1211,6 +1667,9 @@
       if (this.elRamSelect) this.elRamSelect.removeEventListener('change', this._onRamChange);
       if (this.elAddressToggle) this.elAddressToggle.removeEventListener('click', this._onAddressToggle);
       if (this.elAddressCopy) this.elAddressCopy.removeEventListener('click', this._onAddressCopy);
+      if (this.elPlayersRefresh) {
+        this.elPlayersRefresh.removeEventListener('click', this._onPlayersRefresh);
+      }
       if (this.elClearBtn) this.elClearBtn.removeEventListener('click', this._onClearClick);
       if (this.elJumpBtn) this.elJumpBtn.removeEventListener('click', this._onJumpClick);
       if (this.elViewport) this.elViewport.removeEventListener('scroll', this._onViewportScroll);
@@ -1239,6 +1698,7 @@
   global.initMcServerCards = initMcServerCards;
   global.resolveMcBridgeConfig = resolveBridgeConfig;
   global.formatMcMemoryBytes = formatMemoryBytes;
+  global.parseMcPlayerLogLine = parsePlayerLogLine;
 
   if (typeof document !== 'undefined') {
     if (document.readyState === 'loading') {
